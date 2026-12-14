@@ -9,7 +9,7 @@
 #define TAG "MeshcoreZero"
 
 #define BAUD_RATE 115200
-#define FRAME_MAX 172
+#define FRAME_MAX 176
 #define NAME_MAX  20
 #define TEXT_MAX  40
 #define LINE_MAX  21
@@ -17,6 +17,9 @@
 #define CMD_SEND_CHANNEL_TXT_MSG 3
 #define CMD_SYNC_NEXT_MESSAGE    10
 #define CMD_GET_CHANNEL          31
+#define CMD_PEEK_RECENT          67
+
+#define HIST_MAX 12
 
 #define PKT_OK            0x00
 #define PKT_ERR           0x01
@@ -43,10 +46,15 @@ typedef enum {
 typedef enum {
     StConnect,
     StChannel,
-    StSync,
+    StPeek,
     StSend,
     StIdle,
 } LinkState;
+
+typedef struct {
+    char text[TEXT_MAX + 1];
+    uint32_t ts;
+} HistItem;
 
 typedef struct {
     char line1[22];
@@ -68,7 +76,8 @@ typedef struct {
     bool connected;
     bool send_req;
     LinkState state;
-    bool sync_again;
+    bool peek_again;
+    bool needs_radio;
     uint32_t rx_bytes;
     uint8_t parse_state;
     uint16_t frame_len;
@@ -76,8 +85,9 @@ typedef struct {
     uint8_t frame[FRAME_MAX];
     char node_name[NAME_MAX + 1];
     char channel_name[16];
-    char last_text[TEXT_MAX + 2];
-    bool have_text;
+    HistItem hist[HIST_MAX];
+    uint8_t hist_len;
+    uint8_t hist_pos;
     char draft[TEXT_MAX + 1];
     uint8_t draft_len;
     char kb[TEXT_MAX + 1];
@@ -125,14 +135,26 @@ static void paint(LinkApp* app) {
     char hint[22];
     furi_mutex_acquire(app->lock, FuriWaitForever);
     bool connected = app->connected;
-    bool have_text = app->have_text;
+    bool needs_radio = app->needs_radio;
+    uint8_t hist_len = app->hist_len;
+    uint8_t hist_pos = app->hist_pos;
+    char shown[TEXT_MAX + 1];
+    if(hist_len > 0 && hist_pos < hist_len) {
+        snprintf(shown, sizeof(shown), "%s", app->hist[hist_pos].text);
+    } else {
+        shown[0] = '\0';
+    }
     snprintf(top, sizeof(top), "%s", connected ? app->channel_name : "Meshcore Zero");
     if(!connected) {
         snprintf(a, sizeof(a), "Waiting for node");
         snprintf(b, sizeof(b), "rx %lu bytes", (unsigned long)app->rx_bytes);
         snprintf(hint, sizeof(hint), "Back to exit");
-    } else if(have_text) {
-        split_two(app->last_text, a, b);
+    } else if(hist_len > 0) {
+        split_two(shown, a, b);
+        snprintf(hint, sizeof(hint), "%u/%u  Up  OK", (unsigned)(hist_pos + 1), (unsigned)hist_len);
+    } else if(needs_radio) {
+        snprintf(a, sizeof(a), "Radio needs update");
+        snprintf(b, sizeof(b), "to share history");
         snprintf(hint, sizeof(hint), "OK to write");
     } else {
         snprintf(a, sizeof(a), "No messages yet");
@@ -186,8 +208,20 @@ static uint32_t keyboard_back(void* ctx) {
 
 static bool link_input(InputEvent* event, void* ctx) {
     LinkApp* app = ctx;
-    if(event->type != InputTypeShort) return false;
+    if(event->type != InputTypeShort && event->type != InputTypeRepeat) return false;
     if(event->key == InputKeyBack) return false;
+
+    if(event->key == InputKeyUp || event->key == InputKeyDown) {
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        if(app->connected && app->hist_len > 0) {
+            if(event->key == InputKeyUp && app->hist_pos > 0) app->hist_pos--;
+            if(event->key == InputKeyDown && app->hist_pos + 1 < app->hist_len) app->hist_pos++;
+        }
+        furi_mutex_release(app->lock);
+        paint(app);
+        return true;
+    }
+    if(event->type != InputTypeShort) return true;
 
     if(event->key == InputKeyOk) {
         bool connected;
@@ -239,11 +273,34 @@ static void send_get_channel(LinkApp* app) {
     send_frame(app, payload, sizeof(payload));
 }
 
-static void send_sync(LinkApp* app) {
-    uint8_t payload[1] = {CMD_SYNC_NEXT_MESSAGE};
-    app->state = StSync;
-    app->sync_again = false;
+static void send_peek(LinkApp* app) {
+    uint8_t payload[2] = {CMD_PEEK_RECENT, HIST_MAX};
+    app->state = StPeek;
+    app->peek_again = false;
     send_frame(app, payload, sizeof(payload));
+}
+
+static void hist_add(LinkApp* app, uint32_t ts, const char* text) {
+    if(!text || !text[0]) return;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    for(uint8_t i = 0; i < app->hist_len; i++) {
+        if(app->hist[i].ts == ts && strcmp(app->hist[i].text, text) == 0) {
+            furi_mutex_release(app->lock);
+            return;
+        }
+    }
+    bool follow = (app->hist_len == 0) || (app->hist_pos + 1 >= app->hist_len);
+    if(app->hist_len == HIST_MAX) {
+        memmove(&app->hist[0], &app->hist[1], sizeof(HistItem) * (HIST_MAX - 1));
+        app->hist_len--;
+        if(app->hist_pos > 0) app->hist_pos--;
+    }
+    HistItem* item = &app->hist[app->hist_len++];
+    item->ts = ts;
+    snprintf(item->text, sizeof(item->text), "%s", text);
+    if(follow) app->hist_pos = (uint8_t)(app->hist_len - 1);
+    furi_mutex_release(app->lock);
+    paint(app);
 }
 
 static void send_draft(LinkApp* app) {
@@ -269,27 +326,20 @@ static void send_draft(LinkApp* app) {
     app->state = StSend;
     send_frame(app, payload, (uint16_t)(7 + len));
 
-    furi_mutex_acquire(app->lock, FuriWaitForever);
-    app->last_text[0] = '>';
-    memcpy(app->last_text + 1, text, len);
-    app->last_text[len + 1] = '\0';
-    app->have_text = true;
-    furi_mutex_release(app->lock);
-    paint(app);
+    char shown[TEXT_MAX + 1];
+    shown[0] = '>';
+    memcpy(shown + 1, text, len);
+    shown[len + 1] = '\0';
+    hist_add(app, timestamp, shown);
 }
 
-static void show_message(LinkApp* app, const char* prefix, const uint8_t* text, uint16_t len) {
+static void show_message(LinkApp* app, const char* prefix, uint32_t ts, const uint8_t* text, uint16_t len) {
     char body[TEXT_MAX + 1];
     size_t prefix_len = strlen(prefix);
-    size_t room = sizeof(app->last_text) - prefix_len;
-    if(room > sizeof(body)) room = sizeof(body);
-    copy_printable(body, room, text, len);
-    furi_mutex_acquire(app->lock, FuriWaitForever);
-    memcpy(app->last_text, prefix, prefix_len);
-    memcpy(app->last_text + prefix_len, body, strlen(body) + 1);
-    app->have_text = true;
-    furi_mutex_release(app->lock);
-    paint(app);
+    size_t room = sizeof(body) - prefix_len;
+    copy_printable(body + prefix_len, room, text, len);
+    memcpy(body, prefix, prefix_len);
+    hist_add(app, ts, body);
 }
 
 static uint16_t channel_text_offset(const uint8_t* frame, uint16_t len) {
@@ -303,6 +353,23 @@ static uint16_t contact_text_offset(const uint8_t* frame, uint16_t len) {
     if(frame[off] == 2) off += 4;
     off += 5;
     return off > len ? len : off;
+}
+
+static uint32_t frame_timestamp(const uint8_t* frame, uint16_t len, bool dm, uint16_t text_off) {
+    uint16_t ts_at;
+    if(dm) {
+        // Signed contact text has 4 extra bytes between the timestamp and the text.
+        uint16_t type_at = frame[0] == PKT_CONTACT_MSG3 ? 11 : 8;
+        bool signed_msg = len > type_at && frame[type_at] == 2;
+        if(text_off < (signed_msg ? 8 : 4)) return 0;
+        ts_at = text_off - (signed_msg ? 8 : 4);
+    } else {
+        if(text_off < 4) return 0;
+        ts_at = text_off - 4;
+    }
+    uint32_t ts = 0;
+    if((uint16_t)(ts_at + 4) <= len) memcpy(&ts, frame + ts_at, 4);
+    return ts;
 }
 
 static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
@@ -321,8 +388,8 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
     }
 
     if(kind == PKT_MSG_WAITING) {
-        app->sync_again = true;
-        if(app->state == StIdle) send_sync(app);
+        app->peek_again = true;
+        if(app->state == StIdle) send_peek(app);
         return;
     }
 
@@ -335,39 +402,49 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
             furi_mutex_release(app->lock);
         }
         paint(app);
-        send_sync(app);
+        send_peek(app);
         return;
     }
 
-    if(kind == PKT_CHANNEL_MSG || kind == PKT_CHANNEL_MSG3) {
-        uint16_t off = channel_text_offset(frame, len);
-        show_message(app, "", frame + off, (uint16_t)(len - off));
-        send_sync(app);
-        return;
-    }
-
-    if(kind == PKT_CONTACT_MSG || kind == PKT_CONTACT_MSG3) {
-        uint16_t off = contact_text_offset(frame, len);
-        show_message(app, "DM ", frame + off, (uint16_t)(len - off));
-        send_sync(app);
+    if(kind == PKT_CHANNEL_MSG || kind == PKT_CHANNEL_MSG3 || kind == PKT_CONTACT_MSG ||
+       kind == PKT_CONTACT_MSG3) {
+        bool dm = kind == PKT_CONTACT_MSG || kind == PKT_CONTACT_MSG3;
+        uint16_t off = dm ? contact_text_offset(frame, len) : channel_text_offset(frame, len);
+        uint32_t ts = frame_timestamp(frame, len, dm, off);
+        show_message(app, dm ? "DM " : "", ts, frame + off, (uint16_t)(len - off));
         return;
     }
 
     if(kind == PKT_NO_MORE) {
+        if(app->state == StPeek) {
+            furi_mutex_acquire(app->lock, FuriWaitForever);
+            app->needs_radio = false;
+            furi_mutex_release(app->lock);
+        }
         app->state = StIdle;
-        if(app->sync_again) send_sync(app);
+        paint(app);
+        if(app->peek_again) send_peek(app);
         return;
     }
 
     if(kind == PKT_OK && app->state == StSend) {
         app->state = StIdle;
-        if(app->sync_again) send_sync(app);
+        if(app->peek_again) send_peek(app);
         return;
     }
 
-    if(kind == PKT_ERR && (app->state == StSend || app->state == StChannel)) {
-        if(app->state == StChannel) send_sync(app);
-        else app->state = StIdle;
+    if(kind == PKT_ERR && (app->state == StSend || app->state == StChannel || app->state == StPeek)) {
+        if(app->state == StPeek) {
+            furi_mutex_acquire(app->lock, FuriWaitForever);
+            app->needs_radio = true;
+            furi_mutex_release(app->lock);
+            app->state = StIdle;
+            paint(app);
+        } else if(app->state == StChannel) {
+            send_peek(app);
+        } else {
+            app->state = StIdle;
+        }
     }
 }
 
@@ -426,9 +503,9 @@ static int32_t link_worker(void* ctx) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         send_req = app->send_req;
         furi_mutex_release(app->lock);
-        if(send_req && (app->state == StIdle || app->state == StSync)) {
-            if(app->state == StSync) {
-                // A sync reply is still coming. The flag stays set and the next idle pass sends.
+        if(send_req && (app->state == StIdle || app->state == StPeek)) {
+            if(app->state == StPeek) {
+                // A peek reply is still coming. The flag stays set and the next idle pass sends.
             } else {
                 send_draft(app);
             }
