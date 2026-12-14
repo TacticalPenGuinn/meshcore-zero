@@ -1,0 +1,5 @@
+dist/
+*.fap
+*.elf
+.vscode/
+.idea/
