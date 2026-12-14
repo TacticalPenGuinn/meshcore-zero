@@ -11,7 +11,7 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 - Turns on the Flipper's GPIO 5V, then connects to the Nibble companion.
 - Shows the node name from the radio's self-info frame.
 - Reads plain text on channel 0 (Public) and shows the latest message.
-- Writes a Public message from the D-pad (see [Usage](#usage)).
+- Writes a Public message with the Flipper keyboard (see [Usage](#usage)).
 - Leaves 5V on when you exit, so the radio stays up for the phone.
 
 ## Hardware
@@ -62,14 +62,8 @@ The built app is `dist/meshcore_zero.fap`. `ufbt launch` builds it, installs it 
 
 1. Start **Meshcore Zero** from the GPIO category of the apps menu. The app turns on 5V and connects to the radio.
 2. Once connected, the screen shows the node name and the latest Public message, or "No messages yet".
-3. Press OK to write a message:
-   - Up/Down changes the letter.
-   - Right adds it.
-   - Left deletes the last letter.
-   - OK sends.
-   - Back cancels.
-4. The character set is lowercase letters, digits, space, and `. ! ? -`.
-5. Press Back to exit. 5V stays on so the radio keeps running for the phone.
+3. Press OK to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
+4. Press Back on the chat screen to exit. 5V stays on so the radio keeps running for the phone.
 
 ![Composing "hello world" on the Public channel](photos/IMG_0350.jpg)
 

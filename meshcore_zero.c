@@ -2,6 +2,7 @@
 #include <furi_hal.h>
 #include <expansion/expansion.h>
 #include <gui/gui.h>
+#include <gui/modules/text_input.h>
 #include <gui/view_dispatcher.h>
 #include <gui/view.h>
 
@@ -28,7 +29,10 @@
 #define PKT_CHANNEL_INFO  0x12
 #define PKT_MSG_WAITING   0x83
 
-static const char charset[] = "abcdefghijklmnopqrstuvwxyz0123456789 .!?-";
+typedef enum {
+    ViewChat,
+    ViewKeyboard,
+} AppView;
 
 typedef enum {
     EvStop = (1 << 0),
@@ -55,13 +59,13 @@ typedef struct {
     Gui* gui;
     ViewDispatcher* view_dispatcher;
     View* view;
+    TextInput* text_input;
     FuriThread* worker;
     FuriStreamBuffer* rx_stream;
     FuriHalSerialHandle* serial;
     FuriMutex* lock;
     bool otg_was_on;
     bool connected;
-    bool composing;
     bool send_req;
     LinkState state;
     bool sync_again;
@@ -76,7 +80,7 @@ typedef struct {
     bool have_text;
     char draft[TEXT_MAX + 1];
     uint8_t draft_len;
-    uint8_t glyph;
+    char kb[TEXT_MAX + 1];
 } LinkApp;
 
 static void set_lines(LinkApp* app, const char* a, const char* b, const char* c, const char* d) {
@@ -120,48 +124,26 @@ static void paint(LinkApp* app) {
     char b[22];
     char hint[22];
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    bool composing = app->composing;
     bool connected = app->connected;
     bool have_text = app->have_text;
-    char draft[TEXT_MAX + 2];
-    uint8_t draft_len = app->draft_len;
-    char pending = charset[app->glyph];
     snprintf(top, sizeof(top), "%s", connected ? app->channel_name : "Meshcore Zero");
-    if(composing) {
-        size_t show = draft_len;
-        const char* src = app->draft;
-        if(show > 16) {
-            src += show - 16;
-            show = 16;
-        }
-        snprintf(draft, sizeof(draft), "%.*s%c", (int)show, src, pending);
-        snprintf(hint, sizeof(hint), "OK send  Back cancel");
-    } else if(!connected) {
+    if(!connected) {
         snprintf(a, sizeof(a), "Waiting for node");
         snprintf(b, sizeof(b), "rx %lu bytes", (unsigned long)app->rx_bytes);
         snprintf(hint, sizeof(hint), "Back to exit");
     } else if(have_text) {
         split_two(app->last_text, a, b);
-        snprintf(hint, sizeof(hint), "OK write");
+        snprintf(hint, sizeof(hint), "OK to write");
     } else {
         snprintf(a, sizeof(a), "No messages yet");
         b[0] = '\0';
-        snprintf(hint, sizeof(hint), "OK write");
-    }
-    if(composing) {
-        size_t shown = strlen(draft);
-        if(shown > LINE_MAX) shown = LINE_MAX;
-        memcpy(a, draft, shown);
-        a[shown] = '\0';
-        snprintf(b, sizeof(b), "UpDn char  Right add");
+        snprintf(hint, sizeof(hint), "OK to write");
     }
     char node[NAME_MAX + 1];
     snprintf(node, sizeof(node), "%s", app->node_name);
     furi_mutex_release(app->lock);
 
-    if(composing) {
-        set_lines(app, top, a, b, hint);
-    } else if(!connected) {
+    if(!connected) {
         set_lines(app, top, a, b, hint);
     } else {
         set_lines(app, node[0] ? node : top, a, b[0] ? b : top, hint);
@@ -183,55 +165,40 @@ static void wake_worker(LinkApp* app) {
     if(app->worker) furi_thread_flags_set(furi_thread_get_id(app->worker), EvUi);
 }
 
+static void keyboard_done(void* ctx) {
+    LinkApp* app = ctx;
+    size_t n = strlen(app->kb);
+    if(n > TEXT_MAX) n = TEXT_MAX;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    memcpy(app->draft, app->kb, n);
+    app->draft[n] = '\0';
+    app->draft_len = (uint8_t)n;
+    app->send_req = n > 0;
+    furi_mutex_release(app->lock);
+    view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
+    if(n > 0) wake_worker(app);
+}
+
+static uint32_t keyboard_back(void* ctx) {
+    UNUSED(ctx);
+    return ViewChat;
+}
+
 static bool link_input(InputEvent* event, void* ctx) {
     LinkApp* app = ctx;
-    if(event->type != InputTypeShort && event->type != InputTypeRepeat) return false;
+    if(event->type != InputTypeShort) return false;
+    if(event->key == InputKeyBack) return false;
 
-    if(event->key == InputKeyBack) {
-        bool composing;
+    if(event->key == InputKeyOk) {
+        bool connected;
         furi_mutex_acquire(app->lock, FuriWaitForever);
-        composing = app->composing;
-        if(composing) app->composing = false;
+        connected = app->connected;
         furi_mutex_release(app->lock);
-        if(composing) {
-            paint(app);
-            return true;
-        }
-        return false;
+        if(!connected) return true;
+        app->kb[0] = '\0';
+        text_input_set_header_text(app->text_input, "Message");
+        view_dispatcher_switch_to_view(app->view_dispatcher, ViewKeyboard);
     }
-
-    furi_mutex_acquire(app->lock, FuriWaitForever);
-    if(!app->connected) {
-        furi_mutex_release(app->lock);
-        return true;
-    }
-    if(!app->composing) {
-        if(event->key == InputKeyOk && event->type == InputTypeShort) app->composing = true;
-        furi_mutex_release(app->lock);
-        paint(app);
-        return true;
-    }
-
-    uint8_t glyphs = (uint8_t)(sizeof(charset) - 1);
-    if(event->key == InputKeyUp) {
-        app->glyph = (uint8_t)((app->glyph + glyphs - 1) % glyphs);
-    } else if(event->key == InputKeyDown) {
-        app->glyph = (uint8_t)((app->glyph + 1) % glyphs);
-    } else if(event->key == InputKeyRight) {
-        if(app->draft_len < TEXT_MAX) app->draft[app->draft_len++] = charset[app->glyph];
-        app->draft[app->draft_len] = '\0';
-    } else if(event->key == InputKeyLeft) {
-        if(app->draft_len > 0) app->draft[--app->draft_len] = '\0';
-    } else if(event->key == InputKeyOk && event->type == InputTypeShort) {
-        if(app->draft_len > 0) {
-            app->send_req = true;
-            app->composing = false;
-        }
-    }
-    bool send_req = app->send_req;
-    furi_mutex_release(app->lock);
-    paint(app);
-    if(send_req) wake_worker(app);
     return true;
 }
 
@@ -483,7 +450,6 @@ int32_t meshcore_zero_app(void* p) {
     LinkApp* app = malloc(sizeof(LinkApp));
     memset(app, 0, sizeof(LinkApp));
     app->lock = furi_mutex_alloc(FuriMutexTypeNormal);
-    app->glyph = 0;
     snprintf(app->channel_name, sizeof(app->channel_name), "Public");
 
     app->rx_stream = furi_stream_buffer_alloc(2048, 1);
@@ -498,8 +464,16 @@ int32_t meshcore_zero_app(void* p) {
     view_set_context(app->view, app);
     view_allocate_model(app->view, ViewModelTypeLocking, sizeof(LinkModel));
     view_set_previous_callback(app->view, link_back);
-    view_dispatcher_add_view(app->view_dispatcher, 0, app->view);
-    view_dispatcher_switch_to_view(app->view_dispatcher, 0);
+    view_dispatcher_add_view(app->view_dispatcher, ViewChat, app->view);
+
+    app->text_input = text_input_alloc();
+    text_input_set_result_callback(
+        app->text_input, keyboard_done, app, app->kb, sizeof(app->kb), false);
+    text_input_set_minimum_length(app->text_input, 1);
+    view_set_previous_callback(text_input_get_view(app->text_input), keyboard_back);
+    view_dispatcher_add_view(
+        app->view_dispatcher, ViewKeyboard, text_input_get_view(app->text_input));
+    view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
 
     // The Nibble's UART twitches as 5V comes up. Expansion detection treats
     // that edge as a module, takes USART, and the acquire below would fail
@@ -537,7 +511,9 @@ int32_t meshcore_zero_app(void* p) {
         furi_thread_free(app->worker);
     }
 
-    view_dispatcher_remove_view(app->view_dispatcher, 0);
+    view_dispatcher_remove_view(app->view_dispatcher, ViewKeyboard);
+    view_dispatcher_remove_view(app->view_dispatcher, ViewChat);
+    text_input_free(app->text_input);
     view_free(app->view);
     view_dispatcher_free(app->view_dispatcher);
     furi_record_close(RECORD_GUI);
