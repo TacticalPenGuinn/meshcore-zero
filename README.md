@@ -11,7 +11,7 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 - Turns on the Flipper's GPIO 5V, then connects to the Nibble companion.
 - Shows the node name from the radio's self-info frame.
 - Reads plain text and direct messages into a list of the last 12. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
-- Writes a Public message with the Flipper keyboard (see [Usage](#usage)).
+- Left opens the eight channel slots already on the radio. OK picks a filled slot, and the next message goes there. It starts on Public. Empty slots are left empty. Add a new channel from the phone.
 - Leaves 5V on when you exit, so the radio stays up for the phone.
 
 ## Hardware
@@ -61,9 +61,10 @@ The built app is `dist/meshcore_zero.fap`. `ufbt launch` builds it, installs it 
 ## Usage
 
 1. Start **Meshcore Zero** from the GPIO category of the apps menu. The app turns on 5V and connects to the radio.
-2. Once connected, the screen shows the node name and one message, or "No messages yet". Up and Down move through the last 12. The bottom line shows the place in the list, such as `3/12`.
-3. Press OK to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
-4. Press Back on the chat screen to exit. 5V stays on so the radio keeps running for the phone.
+2. Once connected, the screen shows the node name and one message, or "No messages yet". Up and Down move through the last 12. The bottom line shows the channel, the place in the list, and `L`.
+3. Press Left for the channel list. Up and Down move through slots 0 to 7. A star marks the channel you are sending on. OK selects a named slot. Back returns to the messages. An empty slot cannot be selected.
+4. Press OK to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
+5. Press Back on the chat screen to exit. 5V stays on so the radio keeps running for the phone.
 
 ![Composing "hello world" on the Public channel](photos/IMG_0350.jpg)
 

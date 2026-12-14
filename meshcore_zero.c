@@ -20,6 +20,7 @@
 #define CMD_PEEK_RECENT          67
 
 #define HIST_MAX 12
+#define CHAN_MAX 8
 
 #define PKT_OK            0x00
 #define PKT_ERR           0x01
@@ -57,6 +58,11 @@ typedef struct {
 } HistItem;
 
 typedef struct {
+    char name[16];
+    bool set;
+} ChanSlot;
+
+typedef struct {
     char line1[22];
     char line2[22];
     char line3[22];
@@ -85,6 +91,11 @@ typedef struct {
     uint8_t frame[FRAME_MAX];
     char node_name[NAME_MAX + 1];
     char channel_name[16];
+    ChanSlot chans[CHAN_MAX];
+    uint8_t chan_idx;
+    uint8_t chan_scan;
+    uint8_t chan_cursor;
+    bool show_channels;
     HistItem hist[HIST_MAX];
     uint8_t hist_len;
     uint8_t hist_pos;
@@ -128,16 +139,32 @@ static void split_two(const char* text, char* a, char* b) {
     b[rest] = '\0';
 }
 
+static void format_chan(char* dest, size_t n, uint8_t idx, bool current, bool selected, const ChanSlot* slot) {
+    const char* label = slot->set && slot->name[0] ? slot->name : "empty";
+    snprintf(dest, n, "%c%u %.12s%s", current ? '>' : ' ', idx, label, selected ? " *" : "");
+}
+
 static void paint(LinkApp* app) {
     char top[22];
     char a[22];
     char b[22];
     char hint[22];
+    char rows[3][22];
     furi_mutex_acquire(app->lock, FuriWaitForever);
     bool connected = app->connected;
     bool needs_radio = app->needs_radio;
+    bool listing = app->show_channels;
     uint8_t hist_len = app->hist_len;
     uint8_t hist_pos = app->hist_pos;
+    uint8_t cursor = app->chan_cursor;
+    uint8_t selected = app->chan_idx;
+    if(listing) {
+        for(int row = 0; row < 3; row++) {
+            int idx = (int)cursor + row - 1;
+            if(idx < 0 || idx >= CHAN_MAX) rows[row][0] = '\0';
+            else format_chan(rows[row], sizeof(rows[row]), (uint8_t)idx, idx == (int)cursor, idx == (int)selected, &app->chans[idx]);
+        }
+    }
     char shown[TEXT_MAX + 1];
     if(hist_len > 0 && hist_pos < hist_len) {
         snprintf(shown, sizeof(shown), "%s", app->hist[hist_pos].text);
@@ -151,21 +178,29 @@ static void paint(LinkApp* app) {
         snprintf(hint, sizeof(hint), "Back to exit");
     } else if(hist_len > 0) {
         split_two(shown, a, b);
-        snprintf(hint, sizeof(hint), "%u/%u  Up  OK", (unsigned)(hist_pos + 1), (unsigned)hist_len);
+        snprintf(
+            hint,
+            sizeof(hint),
+            "%.6s %u/%u L",
+            app->channel_name[0] ? app->channel_name : "Ch",
+            (unsigned)(hist_pos + 1),
+            (unsigned)hist_len);
     } else if(needs_radio) {
         snprintf(a, sizeof(a), "Radio needs update");
         snprintf(b, sizeof(b), "to share history");
-        snprintf(hint, sizeof(hint), "OK to write");
+        snprintf(hint, sizeof(hint), "Left list  OK");
     } else {
         snprintf(a, sizeof(a), "No messages yet");
-        b[0] = '\0';
-        snprintf(hint, sizeof(hint), "OK to write");
+        snprintf(b, sizeof(b), "%s", app->channel_name);
+        snprintf(hint, sizeof(hint), "Left list  OK");
     }
     char node[NAME_MAX + 1];
     snprintf(node, sizeof(node), "%s", app->node_name);
     furi_mutex_release(app->lock);
 
-    if(!connected) {
+    if(listing) {
+        set_lines(app, rows[0][0] ? rows[0] : "Channels", rows[1], rows[2], "OK use   Back");
+    } else if(!connected) {
         set_lines(app, top, a, b, hint);
     } else {
         set_lines(app, node[0] ? node : top, a, b[0] ? b : top, hint);
@@ -209,11 +244,24 @@ static uint32_t keyboard_back(void* ctx) {
 static bool link_input(InputEvent* event, void* ctx) {
     LinkApp* app = ctx;
     if(event->type != InputTypeShort && event->type != InputTypeRepeat) return false;
-    if(event->key == InputKeyBack) return false;
+
+    if(event->key == InputKeyBack) {
+        bool listing;
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        listing = app->show_channels;
+        if(listing) app->show_channels = false;
+        furi_mutex_release(app->lock);
+        if(!listing) return false;
+        paint(app);
+        return true;
+    }
 
     if(event->key == InputKeyUp || event->key == InputKeyDown) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
-        if(app->connected && app->hist_len > 0) {
+        if(app->show_channels) {
+            if(event->key == InputKeyUp && app->chan_cursor > 0) app->chan_cursor--;
+            if(event->key == InputKeyDown && app->chan_cursor + 1 < CHAN_MAX) app->chan_cursor++;
+        } else if(app->connected && app->hist_len > 0) {
             if(event->key == InputKeyUp && app->hist_pos > 0) app->hist_pos--;
             if(event->key == InputKeyDown && app->hist_pos + 1 < app->hist_len) app->hist_pos++;
         }
@@ -223,14 +271,44 @@ static bool link_input(InputEvent* event, void* ctx) {
     }
     if(event->type != InputTypeShort) return true;
 
-    if(event->key == InputKeyOk) {
+    if(event->key == InputKeyLeft) {
         bool connected;
         furi_mutex_acquire(app->lock, FuriWaitForever);
         connected = app->connected;
+        if(connected && !app->show_channels) {
+            app->show_channels = true;
+            app->chan_cursor = app->chan_idx;
+        }
         furi_mutex_release(app->lock);
-        if(!connected) return true;
+        if(connected) paint(app);
+        return true;
+    }
+
+    if(event->key == InputKeyOk) {
+        bool connected;
+        bool listing;
+        bool chosen;
+        const char* header = "Message";
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        connected = app->connected;
+        listing = app->show_channels;
+        chosen = false;
+        if(listing && app->chans[app->chan_cursor].set) {
+            app->chan_idx = app->chan_cursor;
+            snprintf(app->channel_name, sizeof(app->channel_name), "%s", app->chans[app->chan_idx].name);
+            app->show_channels = false;
+            chosen = true;
+        } else if(!listing && app->channel_name[0]) {
+            header = app->channel_name;
+        }
+        furi_mutex_release(app->lock);
+        if(!connected || (listing && !chosen)) return true;
+        if(listing) {
+            paint(app);
+            return true;
+        }
         app->kb[0] = '\0';
-        text_input_set_header_text(app->text_input, "Message");
+        text_input_set_header_text(app->text_input, header);
         view_dispatcher_switch_to_view(app->view_dispatcher, ViewKeyboard);
     }
     return true;
@@ -267,10 +345,37 @@ static void send_app_start(LinkApp* app) {
     send_frame(app, payload, sizeof(payload));
 }
 
-static void send_get_channel(LinkApp* app) {
-    uint8_t payload[2] = {CMD_GET_CHANNEL, 0};
+static void send_get_channel(LinkApp* app, uint8_t idx) {
+    uint8_t payload[2] = {CMD_GET_CHANNEL, idx};
     app->state = StChannel;
+    app->chan_scan = idx;
     send_frame(app, payload, sizeof(payload));
+}
+
+static void store_channel(LinkApp* app, uint8_t idx, const char* name) {
+    if(idx >= CHAN_MAX) return;
+    bool listing;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    bool set = name && name[0];
+    app->chans[idx].set = set;
+    if(set) snprintf(app->chans[idx].name, sizeof(app->chans[idx].name), "%s", name);
+    else app->chans[idx].name[0] = '\0';
+    if(set && idx == app->chan_idx) {
+        snprintf(app->channel_name, sizeof(app->channel_name), "%s", app->chans[idx].name);
+    }
+    listing = app->show_channels;
+    furi_mutex_release(app->lock);
+    if(listing) paint(app);
+}
+
+static void send_peek(LinkApp* app);
+
+static void scan_next_channel(LinkApp* app) {
+    if(app->chan_scan + 1 < CHAN_MAX) send_get_channel(app, (uint8_t)(app->chan_scan + 1));
+    else {
+        paint(app);
+        send_peek(app);
+    }
 }
 
 static void send_peek(LinkApp* app) {
@@ -306,7 +411,9 @@ static void hist_add(LinkApp* app, uint32_t ts, const char* text) {
 static void send_draft(LinkApp* app) {
     char text[TEXT_MAX + 1];
     uint8_t len;
+    uint8_t channel;
     furi_mutex_acquire(app->lock, FuriWaitForever);
+    channel = app->chan_idx;
     len = app->draft_len;
     memcpy(text, app->draft, len);
     text[len] = '\0';
@@ -320,16 +427,23 @@ static void send_draft(LinkApp* app) {
     uint32_t timestamp = furi_hal_rtc_get_timestamp();
     payload[0] = CMD_SEND_CHANNEL_TXT_MSG;
     payload[1] = 0;
-    payload[2] = 0;
+    payload[2] = channel;
     memcpy(&payload[3], &timestamp, 4);
     memcpy(&payload[7], text, len);
     app->state = StSend;
     send_frame(app, payload, (uint16_t)(7 + len));
 
     char shown[TEXT_MAX + 1];
-    shown[0] = '>';
-    memcpy(shown + 1, text, len);
-    shown[len + 1] = '\0';
+    size_t used = 0;
+    shown[used++] = '>';
+    if(channel > 0 && channel < CHAN_MAX) {
+        shown[used++] = (char)('0' + channel);
+        shown[used++] = ' ';
+    }
+    size_t copy = len;
+    if(used + copy > TEXT_MAX) copy = TEXT_MAX - used;
+    memcpy(shown + used, text, copy);
+    shown[used + copy] = '\0';
     hist_add(app, timestamp, shown);
 }
 
@@ -383,7 +497,7 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         app->connected = true;
         furi_mutex_release(app->lock);
         paint(app);
-        send_get_channel(app);
+        send_get_channel(app, 0);
         return;
     }
 
@@ -393,16 +507,11 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         return;
     }
 
-    if(kind == PKT_CHANNEL_INFO && len >= 34) {
+    if(kind == PKT_CHANNEL_INFO && len >= 34 && app->state == StChannel) {
         char name[16];
         copy_printable(name, sizeof(name), frame + 2, 32);
-        if(name[0]) {
-            furi_mutex_acquire(app->lock, FuriWaitForever);
-            snprintf(app->channel_name, sizeof(app->channel_name), "%s", name);
-            furi_mutex_release(app->lock);
-        }
-        paint(app);
-        send_peek(app);
+        store_channel(app, frame[1], name);
+        scan_next_channel(app);
         return;
     }
 
@@ -411,7 +520,15 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         bool dm = kind == PKT_CONTACT_MSG || kind == PKT_CONTACT_MSG3;
         uint16_t off = dm ? contact_text_offset(frame, len) : channel_text_offset(frame, len);
         uint32_t ts = frame_timestamp(frame, len, dm, off);
-        show_message(app, dm ? "DM " : "", ts, frame + off, (uint16_t)(len - off));
+        char prefix[6];
+        prefix[0] = '\0';
+        if(dm) {
+            snprintf(prefix, sizeof(prefix), "DM ");
+        } else {
+            uint8_t msg_ch = frame[0] == PKT_CHANNEL_MSG3 ? (len > 4 ? frame[4] : 0) : (len > 1 ? frame[1] : 0);
+            if(msg_ch > 0 && msg_ch < CHAN_MAX) snprintf(prefix, sizeof(prefix), "%u ", msg_ch);
+        }
+        show_message(app, prefix, ts, frame + off, (uint16_t)(len - off));
         return;
     }
 
@@ -441,7 +558,8 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
             app->state = StIdle;
             paint(app);
         } else if(app->state == StChannel) {
-            send_peek(app);
+            store_channel(app, app->chan_scan, "");
+            scan_next_channel(app);
         } else {
             app->state = StIdle;
         }
