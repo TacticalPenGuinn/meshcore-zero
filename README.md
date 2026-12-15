@@ -10,8 +10,9 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 
 - Turns on the Flipper's GPIO 5V, then connects to the Nibble companion.
 - Shows the node name from the radio's self-info frame.
-- Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command. Direct messages stay on the radio for the phone.
+- Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
 - Left opens the eight channel slots already on the radio. OK opens a named channel and shows only that channel's messages. Up and Down scroll them. The next message goes to the open channel. OK on an empty slot asks whether the new channel is Public, a hashtag, or private, then writes it into that slot.
+- Right opens contacts already stored on the radio (from the phone app). OK opens a direct-message thread with that contact. OK again opens the keyboard; Save sends a DM. Reading still leaves the radio's queue for the phone.
 - Leaves 5V on when you exit, so the radio stays up for the phone.
 
 ## Hardware
@@ -64,22 +65,27 @@ The built app is `dist/meshcore_zero.fap`. `ufbt launch` builds it, installs it 
 2. Once connected, the screen title is the open channel, starting with Public. Up and Down move through that channel's messages. The bottom line shows the place in that channel, such as `3/12`.
 3. Press Left for the channel list. Up and Down move through slots 0 to 7. A star marks the channel you are reading. OK opens a named slot and shows its messages, newest first. Back returns without changing the channel.
 4. OK on an empty slot asks which type to add. Public writes the shared Public channel into that slot. Hashtag asks for a name, puts a # in front of it, and uses the key anyone can work out from that name. Private asks for a name and writes a random key that stays on the radio. A short Back on the name screen returns to the type list. A filled slot is left as it is.
-5. Press OK to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
-6. Press Back on the chat screen to exit. 5V stays on so the radio keeps running for the phone.
+5. Press Right for contacts. The list comes from the radio, so the contact must already be known to the phone MeshCore app. OK opens that contact's DM thread. OK again opens the keyboard; Save sends the direct message. Back leaves the DM thread and returns to the channel.
+6. Press OK on a channel or DM thread to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
+7. Press Back on the channel chat screen to exit. 5V stays on so the radio keeps running for the phone.
 
 ### Buttons
 
-The bottom line of the screen is the hint for the screen you are on. `2/2  Up  L` means message 2 of 2, Up and Down scroll, and Left opens the channel list.
+The bottom line of the screen is the hint for the screen you are on. `2/2 L R` means message 2 of 2, Left opens channels, and Right opens contacts.
 
 | Screen | Key | What it does |
 | --- | --- | --- |
-| Chat | Up, Down | Scroll the open channel. A line that starts with `>` is one you sent. |
+| Chat | Up, Down | Scroll the open channel or DM. A line that starts with `>` is one you sent. |
 | Chat | Left | Open slots 0 to 7. A star marks the channel you are reading. |
-| Chat | OK | Open the keyboard and write on this channel. |
-| Chat | Back | Leave the app. 5V stays on. |
+| Chat | Right | Open contacts from the radio. A star marks the open DM. |
+| Chat | OK | Open the keyboard and write on this channel or DM. |
+| Chat | Back | Leave a DM thread, or leave the app from a channel. 5V stays on. |
 | Channel list | Up, Down | Move through the slots. The hint is `OK open  Back` on a named slot and `OK add   Back` on an empty one. |
 | Channel list | OK | Open that channel, or ask Public, Hashtag, or Private when the slot is empty. |
 | Channel list | Back | Close the list. The open channel stays the same. |
+| Contact list | Up, Down | Move through contacts stored on the radio. |
+| Contact list | OK | Open a DM thread with that contact. |
+| Contact list | Back | Close the list. |
 | Type menu | OK | Public writes the shared channel. Hashtag and Private ask for a name. |
 | Type menu | Back | Return to the slot list without writing anything. |
 | Name prompt | Save | Write the channel into the empty slot you selected. |

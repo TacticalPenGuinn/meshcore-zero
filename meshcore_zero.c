@@ -1,6 +1,7 @@
 // Meshcore Zero is a Flipper client for a MeshCore companion on the header UART.
 // The radio keeps the mesh. This app lists the eight channel slots, shows the
-// messages for the slot you open, and can write a new channel into an empty one.
+// messages for the slot you open, can write a new channel into an empty one,
+// and can send a direct message to a contact already stored on the radio.
 // History comes from a peek, which copies messages and leaves the phone's queue.
 
 #include "sha256.h"
@@ -21,7 +22,9 @@
 #define TEXT_MAX  40
 #define LINE_MAX  21
 
+#define CMD_SEND_TXT_MSG         2
 #define CMD_SEND_CHANNEL_TXT_MSG 3
+#define CMD_GET_CONTACTS         4
 // Deletes the oldest queued message. The phone syncs that way. This app must not send it.
 #define CMD_SYNC_NEXT_MESSAGE 10
 #define CMD_GET_CHANNEL       31
@@ -30,20 +33,27 @@
 
 #define HIST_MAX         12
 #define CHAN_MAX         8
+#define CONTACT_MAX      16
+#define PUB_PREFIX_LEN   6
 #define SHOWN_NAME_LEN   16
 #define RADIO_NAME_LEN   32
 #define SECRET_LEN       16
+#define CONTACT_FRAME_MIN 148
 
-#define PKT_OK           0x00
-#define PKT_ERR          0x01
-#define PKT_SELF_INFO    0x05
-#define PKT_CONTACT_MSG  0x07
-#define PKT_CHANNEL_MSG  0x08
-#define PKT_NO_MORE      0x0A
-#define PKT_CONTACT_MSG3 0x10
-#define PKT_CHANNEL_MSG3 0x11
-#define PKT_CHANNEL_INFO 0x12
-#define PKT_MSG_WAITING  0x83
+#define PKT_OK             0x00
+#define PKT_ERR            0x01
+#define PKT_CONTACTS_START 0x02
+#define PKT_CONTACT        0x03
+#define PKT_END_CONTACTS   0x04
+#define PKT_SELF_INFO      0x05
+#define PKT_SENT           0x06
+#define PKT_CONTACT_MSG    0x07
+#define PKT_CHANNEL_MSG    0x08
+#define PKT_NO_MORE        0x0A
+#define PKT_CONTACT_MSG3   0x10
+#define PKT_CHANNEL_MSG3   0x11
+#define PKT_CHANNEL_INFO   0x12
+#define PKT_MSG_WAITING    0x83
 
 typedef enum {
     ViewChat,
@@ -66,6 +76,7 @@ typedef enum {
 typedef enum {
     StConnect,
     StChannel,
+    StContacts,
     StPeek,
     StSend,
     StAdd,
@@ -94,6 +105,13 @@ typedef struct {
     char name[SHOWN_NAME_LEN];
     bool filled;
 } ChannelSlot;
+
+// A contact already on the radio. Only the name and key prefix are kept here.
+typedef struct {
+    char name[SHOWN_NAME_LEN];
+    uint8_t pub[PUB_PREFIX_LEN];
+    bool filled;
+} ContactSlot;
 
 // What OK on an empty slot is about to write. The radio stores name plus secret.
 typedef struct {
@@ -126,6 +144,8 @@ typedef struct {
     bool otg_was_on;
     bool connected;
     bool send_req;
+    bool send_is_dm;
+    bool contacts_req;
     bool peek_again;
     bool needs_radio;
     LinkState state;
@@ -145,6 +165,17 @@ typedef struct {
     char notice[22];
     ChannelLog log[CHAN_MAX];
     NewChannel new_channel;
+
+    ContactSlot contact[CONTACT_MAX];
+    uint8_t contact_count;
+    uint8_t contact_cursor;
+    bool contacts_open;
+    bool contacts_ready;
+    bool dm_mode;
+    uint8_t dm_idx;
+    ChannelLog dm_log;
+    uint8_t dm_pub[PUB_PREFIX_LEN];
+    char dm_name[SHOWN_NAME_LEN];
 
     char draft[TEXT_MAX + 1];
     uint8_t draft_len;
@@ -288,6 +319,7 @@ static void keyboard_done(void* ctx) {
     memcpy(app->draft, app->kb, len);
     app->draft[len] = '\0';
     app->draft_len = (uint8_t)len;
+    app->send_is_dm = app->dm_mode;
     app->send_req = len > 0;
     furi_mutex_release(app->lock);
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
@@ -312,13 +344,23 @@ static void format_slot_row(
     snprintf(dest, size, "%c%u %.12s%s", highlighted ? '>' : ' ', idx, label, open ? " *" : "");
 }
 
+static void format_contact_row(
+    char* dest,
+    size_t size,
+    bool highlighted,
+    bool open,
+    const ContactSlot* slot) {
+    const char* label = slot->filled && slot->name[0] ? slot->name : "?";
+    snprintf(dest, size, "%c%.16s%s", highlighted ? '>' : ' ', label, open ? " *" : "");
+}
+
 static void fill_list_lines(LinkApp* app, char line[4][22]) {
     uint8_t cursor = app->list_cursor;
     for(int row = 0; row < 3; row++) {
         int idx = (int)cursor + row - 1;
         if(idx < 0 || idx >= CHAN_MAX) continue;
         bool highlighted = idx == (int)cursor;
-        bool open = idx == (int)app->open_idx;
+        bool open = !app->dm_mode && idx == (int)app->open_idx;
         format_slot_row(line[row], sizeof(line[row]), (uint8_t)idx, highlighted, open, &app->channel[idx]);
     }
     // The row above slot 0 does not exist. Use it as the list title.
@@ -329,12 +371,67 @@ static void fill_list_lines(LinkApp* app, char line[4][22]) {
     else snprintf(line[3], sizeof(line[3]), "OK add   Back");
 }
 
+static void fill_contact_lines(LinkApp* app, char line[4][22]) {
+    if(!app->contacts_ready) {
+        snprintf(line[0], sizeof(line[0]), "Contacts");
+        snprintf(line[1], sizeof(line[1]), "Loading...");
+        snprintf(line[3], sizeof(line[3]), "Back");
+        return;
+    }
+    if(app->contact_count == 0) {
+        snprintf(line[0], sizeof(line[0]), "Contacts");
+        snprintf(line[1], sizeof(line[1]), "No contacts yet");
+        snprintf(line[2], sizeof(line[2]), "Pair phone first");
+        snprintf(line[3], sizeof(line[3]), "Back");
+        return;
+    }
+
+    uint8_t cursor = app->contact_cursor;
+    if(cursor >= app->contact_count) cursor = (uint8_t)(app->contact_count - 1);
+    for(int row = 0; row < 3; row++) {
+        int idx = (int)cursor + row - 1;
+        if(idx < 0 || idx >= (int)app->contact_count) continue;
+        bool highlighted = idx == (int)cursor;
+        bool open = app->dm_mode && idx == (int)app->dm_idx;
+        format_contact_row(line[row], sizeof(line[row]), highlighted, open, &app->contact[idx]);
+    }
+    if(!line[0][0]) snprintf(line[0], sizeof(line[0]), "Contacts");
+
+    if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
+    else snprintf(line[3], sizeof(line[3]), "OK DM    Back");
+}
+
 static void fill_chat_lines(LinkApp* app, char line[4][22]) {
     if(!app->connected) {
         snprintf(line[0], sizeof(line[0]), "Meshcore Zero");
         snprintf(line[1], sizeof(line[1]), "Waiting for node");
         snprintf(line[2], sizeof(line[2]), "rx %lu bytes", (unsigned long)app->rx_bytes);
         snprintf(line[3], sizeof(line[3]), "Back to exit");
+        return;
+    }
+
+    if(app->dm_mode) {
+        const char* title = app->dm_name[0] ? app->dm_name : "Direct";
+        snprintf(line[0], sizeof(line[0]), "%s", title);
+        uint8_t count = app->dm_log.count;
+        uint8_t pos = app->dm_log.cursor;
+        if(count > 0 && pos < count) {
+            split_two(app->dm_log.items[pos].text, line[1], line[2]);
+            if(!line[2][0]) snprintf(line[2], sizeof(line[2]), " ");
+            if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
+            else
+                snprintf(
+                    line[3],
+                    sizeof(line[3]),
+                    "%u/%u Up R",
+                    (unsigned)(pos + 1),
+                    (unsigned)count);
+            return;
+        }
+        snprintf(line[1], sizeof(line[1]), "No DMs yet");
+        snprintf(line[2], sizeof(line[2]), "OK to write");
+        if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
+        else snprintf(line[3], sizeof(line[3]), "Right list OK");
         return;
     }
 
@@ -348,25 +445,28 @@ static void fill_chat_lines(LinkApp* app, char line[4][22]) {
     if(count > 0 && pos < count) {
         split_two(app->log[idx].items[pos].text, line[1], line[2]);
         if(!line[2][0]) snprintf(line[2], sizeof(line[2]), " ");
-        snprintf(line[3], sizeof(line[3]), "%u/%u  Up  L", (unsigned)(pos + 1), (unsigned)count);
+        if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
+        else snprintf(line[3], sizeof(line[3]), "%u/%u L R", (unsigned)(pos + 1), (unsigned)count);
         return;
     }
     if(app->needs_radio) {
         snprintf(line[1], sizeof(line[1]), "Radio needs update");
         snprintf(line[2], sizeof(line[2]), "to share history");
-        snprintf(line[3], sizeof(line[3]), "Left list  OK");
+        snprintf(line[3], sizeof(line[3]), "L list  R  OK");
         return;
     }
     snprintf(line[1], sizeof(line[1]), "No messages yet");
     snprintf(line[2], sizeof(line[2]), "%s", app->channel_name);
-    snprintf(line[3], sizeof(line[3]), "Left list  OK");
+    if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
+    else snprintf(line[3], sizeof(line[3]), "L list  R  OK");
 }
 
 static void paint(LinkApp* app) {
     char line[4][22];
     memset(line, 0, sizeof(line));
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    if(app->list_open) fill_list_lines(app, line);
+    if(app->contacts_open) fill_contact_lines(app, line);
+    else if(app->list_open) fill_list_lines(app, line);
     else fill_chat_lines(app, line);
     furi_mutex_release(app->lock);
     set_lines(app, line[0], line[1], line[2], line[3]);
@@ -384,22 +484,43 @@ static void link_draw(Canvas* canvas, void* ctx) {
 }
 
 static bool on_back(LinkApp* app) {
-    bool listing;
+    bool stay;
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    listing = app->list_open;
-    if(listing) app->list_open = false;
+    if(app->contacts_open) {
+        app->contacts_open = false;
+        stay = true;
+    } else if(app->list_open) {
+        app->list_open = false;
+        stay = true;
+    } else if(app->dm_mode) {
+        app->dm_mode = false;
+        stay = true;
+    } else {
+        stay = false;
+    }
     furi_mutex_release(app->lock);
-    if(!listing) return false;
+    if(!stay) return false;
     paint(app);
     return true;
 }
 
 static bool on_scroll(LinkApp* app, InputKey key) {
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    if(app->list_open) {
+    if(app->contacts_open) {
+        app->notice[0] = '\0';
+        if(key == InputKeyUp && app->contact_cursor > 0) app->contact_cursor--;
+        if(key == InputKeyDown && app->contact_count > 0 &&
+           app->contact_cursor + 1 < app->contact_count) {
+            app->contact_cursor++;
+        }
+    } else if(app->list_open) {
         app->notice[0] = '\0';
         if(key == InputKeyUp && app->list_cursor > 0) app->list_cursor--;
         if(key == InputKeyDown && app->list_cursor + 1 < CHAN_MAX) app->list_cursor++;
+    } else if(app->dm_mode && app->dm_log.count > 0) {
+        ChannelLog* log = &app->dm_log;
+        if(key == InputKeyUp && log->cursor > 0) log->cursor--;
+        if(key == InputKeyDown && log->cursor + 1 < log->count) log->cursor++;
     } else if(app->connected && app->open_idx < CHAN_MAX && app->log[app->open_idx].count > 0) {
         ChannelLog* log = &app->log[app->open_idx];
         if(key == InputKeyUp && log->cursor > 0) log->cursor--;
@@ -414,38 +535,96 @@ static bool on_left(LinkApp* app) {
     bool connected;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
-    if(connected && !app->list_open) {
+    if(connected) {
+        app->contacts_open = false;
         app->list_open = true;
         app->list_cursor = app->open_idx;
+        app->notice[0] = '\0';
     }
     furi_mutex_release(app->lock);
     if(connected) paint(app);
     return true;
 }
 
+static bool on_right(LinkApp* app) {
+    bool connected;
+    bool wake = false;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    connected = app->connected;
+    if(connected) {
+        app->list_open = false;
+        app->contacts_open = true;
+        app->notice[0] = '\0';
+        if(app->contact_count > 0 && app->contact_cursor >= app->contact_count) {
+            app->contact_cursor = (uint8_t)(app->contact_count - 1);
+        }
+        if(!app->contacts_ready) {
+            app->contacts_req = true;
+            wake = true;
+        }
+    }
+    furi_mutex_release(app->lock);
+    if(connected) {
+        paint(app);
+        if(wake) wake_worker(app);
+    }
+    return true;
+}
+
 static bool on_ok(LinkApp* app) {
     bool connected;
     bool listing;
+    bool contacts;
     bool opened;
-    const char* header = "Message";
+    bool compose;
+    char header[SHOWN_NAME_LEN];
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
     listing = app->list_open;
+    contacts = app->contacts_open;
     opened = false;
+    compose = false;
+    header[0] = '\0';
     app->notice[0] = '\0';
-    if(listing && app->channel[app->list_cursor].filled) {
+
+    if(contacts && app->contacts_ready && app->contact_count > 0 &&
+       app->contact_cursor < app->contact_count &&
+       app->contact[app->contact_cursor].filled) {
+        ContactSlot* slot = &app->contact[app->contact_cursor];
+        bool same = app->dm_mode && app->dm_idx == app->contact_cursor &&
+                    memcmp(app->dm_pub, slot->pub, PUB_PREFIX_LEN) == 0;
+        app->dm_mode = true;
+        app->dm_idx = app->contact_cursor;
+        memcpy(app->dm_pub, slot->pub, PUB_PREFIX_LEN);
+        snprintf(app->dm_name, sizeof(app->dm_name), "%s", slot->name);
+        if(!same) {
+            memset(&app->dm_log, 0, sizeof(app->dm_log));
+        } else if(app->dm_log.count > 0) {
+            app->dm_log.cursor = (uint8_t)(app->dm_log.count - 1);
+        }
+        app->contacts_open = false;
+        opened = true;
+    } else if(listing && app->channel[app->list_cursor].filled) {
+        app->dm_mode = false;
         app->open_idx = app->list_cursor;
         snprintf(app->channel_name, sizeof(app->channel_name), "%s", app->channel[app->open_idx].name);
         ChannelLog* log = &app->log[app->open_idx];
         if(log->count > 0) log->cursor = (uint8_t)(log->count - 1);
         app->list_open = false;
         opened = true;
-    } else if(!listing && app->channel_name[0]) {
-        header = app->channel_name;
+    } else if(!listing && !contacts) {
+        compose = true;
+        if(app->dm_mode && app->dm_name[0]) {
+            snprintf(header, sizeof(header), "%s", app->dm_name);
+        } else if(app->channel_name[0]) {
+            snprintf(header, sizeof(header), "%s", app->channel_name);
+        } else {
+            snprintf(header, sizeof(header), "Message");
+        }
     }
     furi_mutex_release(app->lock);
     if(!connected) return true;
-    if(listing && opened) {
+    if((listing || contacts) && opened) {
         paint(app);
         return true;
     }
@@ -454,6 +633,8 @@ static bool on_ok(LinkApp* app) {
         view_dispatcher_switch_to_view(app->view_dispatcher, ViewType);
         return true;
     }
+    if(contacts) return true;
+    if(!compose) return true;
     app->kb[0] = '\0';
     text_input_set_header_text(app->text_input, header);
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewKeyboard);
@@ -467,6 +648,7 @@ static bool link_input(InputEvent* event, void* ctx) {
     if(event->key == InputKeyUp || event->key == InputKeyDown) return on_scroll(app, event->key);
     if(event->type != InputTypeShort) return true;
     if(event->key == InputKeyLeft) return on_left(app);
+    if(event->key == InputKeyRight) return on_right(app);
     if(event->key == InputKeyOk) return on_ok(app);
     return true;
 }
@@ -532,23 +714,32 @@ static void send_peek(LinkApp* app) {
     send_frame(app, payload, sizeof(payload));
 }
 
+static void send_get_contacts(LinkApp* app) {
+    uint8_t payload[1] = {CMD_GET_CONTACTS};
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    app->contacts_req = false;
+    app->contacts_ready = false;
+    app->contact_count = 0;
+    app->contact_cursor = 0;
+    memset(app->contact, 0, sizeof(app->contact));
+    furi_mutex_release(app->lock);
+    app->state = StContacts;
+    send_frame(app, payload, sizeof(payload));
+    paint(app);
+}
+
 static void scan_next_channel(LinkApp* app) {
     if(app->scan_idx + 1 < CHAN_MAX) send_get_channel(app, (uint8_t)(app->scan_idx + 1));
     else {
         paint(app);
-        send_peek(app);
+        send_get_contacts(app);
     }
 }
 
-static void hist_add(LinkApp* app, uint8_t channel, uint32_t ts, const char* text) {
-    if(channel >= CHAN_MAX || !text || !text[0]) return;
-    furi_mutex_acquire(app->lock, FuriWaitForever);
-    ChannelLog* log = &app->log[channel];
+static void log_add(ChannelLog* log, uint32_t ts, const char* text) {
+    if(!text || !text[0]) return;
     for(uint8_t i = 0; i < log->count; i++) {
-        if(log->items[i].ts == ts && strcmp(log->items[i].text, text) == 0) {
-            furi_mutex_release(app->lock);
-            return;
-        }
+        if(log->items[i].ts == ts && strcmp(log->items[i].text, text) == 0) return;
     }
     bool follow_tail = (log->count == 0) || (log->cursor + 1 >= log->count);
     if(log->count == HIST_MAX) {
@@ -560,6 +751,22 @@ static void hist_add(LinkApp* app, uint8_t channel, uint32_t ts, const char* tex
     item->ts = ts;
     snprintf(item->text, sizeof(item->text), "%s", text);
     if(follow_tail) log->cursor = (uint8_t)(log->count - 1);
+}
+
+static void hist_add(LinkApp* app, uint8_t channel, uint32_t ts, const char* text) {
+    if(channel >= CHAN_MAX || !text || !text[0]) return;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    log_add(&app->log[channel], ts, text);
+    furi_mutex_release(app->lock);
+    paint(app);
+}
+
+static void dm_hist_add(LinkApp* app, const uint8_t pub[PUB_PREFIX_LEN], uint32_t ts, const char* text) {
+    if(!text || !text[0]) return;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    if(app->dm_mode && memcmp(app->dm_pub, pub, PUB_PREFIX_LEN) == 0) {
+        log_add(&app->dm_log, ts, text);
+    }
     furi_mutex_release(app->lock);
     paint(app);
 }
@@ -568,19 +775,46 @@ static void send_draft(LinkApp* app) {
     char text[TEXT_MAX + 1];
     uint8_t len;
     uint8_t channel;
+    bool is_dm;
+    uint8_t pub[PUB_PREFIX_LEN];
     furi_mutex_acquire(app->lock, FuriWaitForever);
+    is_dm = app->send_is_dm && app->dm_mode;
     channel = app->open_idx;
+    memcpy(pub, app->dm_pub, PUB_PREFIX_LEN);
     len = app->draft_len;
     memcpy(text, app->draft, len);
     text[len] = '\0';
     app->draft_len = 0;
     app->draft[0] = '\0';
     app->send_req = false;
+    app->send_is_dm = false;
     furi_mutex_release(app->lock);
     if(len == 0) return;
 
-    uint8_t payload[7 + TEXT_MAX];
     uint32_t timestamp = furi_hal_rtc_get_timestamp();
+    char shown[TEXT_MAX + 1];
+    shown[0] = '>';
+    size_t copy = len;
+    if(copy > TEXT_MAX - 1) copy = TEXT_MAX - 1;
+    memcpy(shown + 1, text, copy);
+    shown[copy + 1] = '\0';
+
+    if(is_dm) {
+        // CMD_SEND_TXT_MSG: type, attempt, timestamp, 6-byte pubkey prefix, text.
+        uint8_t payload[8 + PUB_PREFIX_LEN + TEXT_MAX];
+        payload[0] = CMD_SEND_TXT_MSG;
+        payload[1] = 0;
+        payload[2] = 0;
+        memcpy(&payload[3], &timestamp, 4);
+        memcpy(&payload[7], pub, PUB_PREFIX_LEN);
+        memcpy(&payload[7 + PUB_PREFIX_LEN], text, len);
+        app->state = StSend;
+        send_frame(app, payload, (uint16_t)(7 + PUB_PREFIX_LEN + len));
+        dm_hist_add(app, pub, timestamp, shown);
+        return;
+    }
+
+    uint8_t payload[7 + TEXT_MAX];
     payload[0] = CMD_SEND_CHANNEL_TXT_MSG;
     payload[1] = 0;
     payload[2] = channel;
@@ -588,13 +822,6 @@ static void send_draft(LinkApp* app) {
     memcpy(&payload[7], text, len);
     app->state = StSend;
     send_frame(app, payload, (uint16_t)(7 + len));
-
-    char shown[TEXT_MAX + 1];
-    shown[0] = '>';
-    size_t copy = len;
-    if(copy > TEXT_MAX - 1) copy = TEXT_MAX - 1;
-    memcpy(shown + 1, text, copy);
-    shown[copy + 1] = '\0';
     hist_add(app, channel, timestamp, shown);
 }
 
@@ -644,6 +871,55 @@ static void on_channel_text(LinkApp* app, const uint8_t* frame, uint16_t len) {
     show_channel_message(app, msg_ch, ts, frame + text_at, (uint16_t)(len - text_at));
 }
 
+static void on_contact_info(LinkApp* app, const uint8_t* frame, uint16_t len) {
+    if(len < CONTACT_FRAME_MIN) return;
+    // RESP_CODE_CONTACT: pubkey[32], type, flags, path_len, path[64], name[32], ...
+    char name[SHOWN_NAME_LEN];
+    copy_printable(name, sizeof(name), frame + 1 + 32 + 3 + 64, RADIO_NAME_LEN);
+    if(!name[0]) return;
+
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    if(app->contact_count < CONTACT_MAX) {
+        ContactSlot* slot = &app->contact[app->contact_count++];
+        slot->filled = true;
+        memcpy(slot->pub, frame + 1, PUB_PREFIX_LEN);
+        snprintf(slot->name, sizeof(slot->name), "%s", name);
+    }
+    furi_mutex_release(app->lock);
+}
+
+static void on_contacts_done(LinkApp* app) {
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    app->contacts_ready = true;
+    if(app->contact_count > 0 && app->contact_cursor >= app->contact_count) {
+        app->contact_cursor = (uint8_t)(app->contact_count - 1);
+    }
+    furi_mutex_release(app->lock);
+    app->state = StIdle;
+    paint(app);
+    send_peek(app);
+}
+
+static void on_contact_text(LinkApp* app, const uint8_t* frame, uint16_t len) {
+    // Leave the radio queue alone. Only mirror into the open DM thread.
+    bool version3 = frame[0] == PKT_CONTACT_MSG3;
+    uint16_t pub_at = version3 ? 4 : 1;
+    if(len < pub_at + PUB_PREFIX_LEN + 2 + 4) return;
+    uint8_t pub[PUB_PREFIX_LEN];
+    memcpy(pub, frame + pub_at, PUB_PREFIX_LEN);
+    uint8_t txt_type = frame[pub_at + PUB_PREFIX_LEN + 1];
+    uint16_t ts_at = (uint16_t)(pub_at + PUB_PREFIX_LEN + 2);
+    uint16_t text_at = (uint16_t)(ts_at + 4);
+    // Signed plain includes a 4-byte signature before the text.
+    if(txt_type == 2) text_at = (uint16_t)(text_at + 4);
+    if(text_at >= len) return;
+    uint32_t ts = 0;
+    memcpy(&ts, frame + ts_at, 4);
+    char body[TEXT_MAX + 1];
+    copy_printable(body, sizeof(body), frame + text_at, (uint16_t)(len - text_at));
+    dm_hist_add(app, pub, ts, body);
+}
+
 static void on_no_more(LinkApp* app) {
     if(app->state == StPeek) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
@@ -667,6 +943,11 @@ static void on_saved_or_sent(LinkApp* app) {
         app->notice[0] = '\0';
         furi_mutex_release(app->lock);
         store_channel(app, idx, name);
+    } else if(app->state == StSend) {
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        app->notice[0] = '\0';
+        furi_mutex_release(app->lock);
+        paint(app);
     }
     app->state = StIdle;
     if(app->peek_again) send_peek(app);
@@ -681,12 +962,29 @@ static void on_radio_error(LinkApp* app) {
         paint(app);
         return;
     }
+    if(app->state == StSend) {
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        snprintf(app->notice, sizeof(app->notice), "Send failed");
+        furi_mutex_release(app->lock);
+        app->state = StIdle;
+        paint(app);
+        return;
+    }
     if(app->state == StPeek) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         app->needs_radio = true;
         furi_mutex_release(app->lock);
         app->state = StIdle;
         paint(app);
+        return;
+    }
+    if(app->state == StContacts) {
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        app->contacts_ready = true;
+        furi_mutex_release(app->lock);
+        app->state = StIdle;
+        paint(app);
+        send_peek(app);
         return;
     }
     if(app->state == StChannel) {
@@ -699,8 +997,6 @@ static void on_radio_error(LinkApp* app) {
 
 static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
     uint8_t kind = frame[0];
-    // Direct messages stay on the radio for the phone. A channel view does not show them.
-    if(kind == PKT_CONTACT_MSG || kind == PKT_CONTACT_MSG3) return;
 
     if(!app->connected && kind == PKT_SELF_INFO) {
         on_self_info(app, frame, len);
@@ -715,6 +1011,21 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         on_channel_info(app, frame);
         return;
     }
+    if(kind == PKT_CONTACTS_START && app->state == StContacts) {
+        return;
+    }
+    if(kind == PKT_CONTACT && app->state == StContacts) {
+        on_contact_info(app, frame, len);
+        return;
+    }
+    if(kind == PKT_END_CONTACTS && app->state == StContacts) {
+        on_contacts_done(app);
+        return;
+    }
+    if(kind == PKT_CONTACT_MSG || kind == PKT_CONTACT_MSG3) {
+        on_contact_text(app, frame, len);
+        return;
+    }
     if(kind == PKT_CHANNEL_MSG || kind == PKT_CHANNEL_MSG3) {
         on_channel_text(app, frame, len);
         return;
@@ -723,12 +1034,14 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         on_no_more(app);
         return;
     }
-    if(kind == PKT_OK && (app->state == StSend || app->state == StAdd)) {
+    // Channel send replies OK. Direct send replies SENT with an ack tag.
+    if((kind == PKT_OK || kind == PKT_SENT) && (app->state == StSend || app->state == StAdd)) {
         on_saved_or_sent(app);
         return;
     }
     if(kind == PKT_ERR &&
-       (app->state == StSend || app->state == StChannel || app->state == StPeek || app->state == StAdd)) {
+       (app->state == StSend || app->state == StChannel || app->state == StPeek ||
+        app->state == StAdd || app->state == StContacts)) {
         on_radio_error(app);
     }
 }
@@ -809,15 +1122,18 @@ static int32_t link_worker(void* ctx) {
 
         bool save_pending = false;
         bool send_pending = false;
+        bool contacts_pending = false;
         furi_mutex_acquire(app->lock, FuriWaitForever);
         save_pending = app->new_channel.save_pending;
         send_pending = app->send_req;
+        contacts_pending = app->contacts_req;
         furi_mutex_release(app->lock);
-        // A peek reply owns the link until it finishes. The flags stay set and the
-        // next idle pass writes the channel or the message.
+        // A peek or contacts reply owns the link until it finishes. The flags stay
+        // set and the next idle pass writes the channel, DM, or message.
         if(app->state == StIdle) {
             if(save_pending) send_set_channel(app);
             else if(send_pending) send_draft(app);
+            else if(contacts_pending) send_get_contacts(app);
         }
 
         now = furi_get_tick();
