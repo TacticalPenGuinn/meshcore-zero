@@ -31,14 +31,16 @@
 #define CMD_SET_CHANNEL       32
 #define CMD_PEEK_RECENT       67
 
-#define HIST_MAX         12
-#define CHAN_MAX         8
-#define CONTACT_MAX      16
-#define PUB_PREFIX_LEN   6
-#define SHOWN_NAME_LEN   16
-#define RADIO_NAME_LEN   32
-#define SECRET_LEN       16
+#define HIST_MAX          12
+#define CHAN_MAX          8
+#define CONTACT_MAX       16
+#define PUB_PREFIX_LEN    6
+#define SHOWN_NAME_LEN    16
+#define RADIO_NAME_LEN    32
+#define SECRET_LEN        16
 #define CONTACT_FRAME_MIN 148
+// Radio replies that never arrive would leave the link busy forever.
+#define LINK_TIMEOUT_MS   4000
 
 #define PKT_OK             0x00
 #define PKT_ERR            0x01
@@ -149,6 +151,7 @@ typedef struct {
     bool peek_again;
     bool needs_radio;
     LinkState state;
+    uint32_t wait_deadline;
     uint32_t rx_bytes;
     FrameParse parse;
     uint16_t frame_len;
@@ -199,6 +202,19 @@ static void set_lines(LinkApp* app, const char* a, const char* b, const char* c,
             snprintf(model->line4, sizeof(model->line4), "%s", d);
         },
         true);
+}
+
+static void link_set_state(LinkApp* app, LinkState state) {
+    app->state = state;
+    if(state == StIdle) {
+        app->wait_deadline = 0;
+    } else {
+        app->wait_deadline = furi_get_tick() + LINK_TIMEOUT_MS;
+    }
+}
+
+static void link_bump_wait(LinkApp* app) {
+    if(app->state != StIdle) app->wait_deadline = furi_get_tick() + LINK_TIMEOUT_MS;
 }
 
 static void copy_printable(char* dest, size_t dest_sz, const uint8_t* src, uint16_t len) {
@@ -669,7 +685,7 @@ static void on_serial_rx(FuriHalSerialHandle* handle, FuriHalSerialRxEvent event
 
 static void send_frame(LinkApp* app, const uint8_t* payload, uint16_t len) {
     uint8_t frame[3 + FRAME_MAX];
-    if(len > FRAME_MAX) return;
+    if(!app->serial || len > FRAME_MAX) return;
     frame[0] = '<';
     frame[1] = len & 0xFF;
     frame[2] = (len >> 8) & 0xFF;
@@ -686,7 +702,7 @@ static void send_app_start(LinkApp* app) {
 
 static void send_get_channel(LinkApp* app, uint8_t idx) {
     uint8_t payload[2] = {CMD_GET_CHANNEL, idx};
-    app->state = StChannel;
+    link_set_state(app, StChannel);
     app->scan_idx = idx;
     send_frame(app, payload, sizeof(payload));
 }
@@ -709,7 +725,7 @@ static void store_channel(LinkApp* app, uint8_t idx, const char* name) {
 
 static void send_peek(LinkApp* app) {
     uint8_t payload[2] = {CMD_PEEK_RECENT, HIST_MAX};
-    app->state = StPeek;
+    link_set_state(app, StPeek);
     app->peek_again = false;
     send_frame(app, payload, sizeof(payload));
 }
@@ -723,7 +739,7 @@ static void send_get_contacts(LinkApp* app) {
     app->contact_cursor = 0;
     memset(app->contact, 0, sizeof(app->contact));
     furi_mutex_release(app->lock);
-    app->state = StContacts;
+    link_set_state(app, StContacts);
     send_frame(app, payload, sizeof(payload));
     paint(app);
 }
@@ -808,7 +824,7 @@ static void send_draft(LinkApp* app) {
         memcpy(&payload[3], &timestamp, 4);
         memcpy(&payload[7], pub, PUB_PREFIX_LEN);
         memcpy(&payload[7 + PUB_PREFIX_LEN], text, len);
-        app->state = StSend;
+        link_set_state(app, StSend);
         send_frame(app, payload, (uint16_t)(7 + PUB_PREFIX_LEN + len));
         dm_hist_add(app, pub, timestamp, shown);
         return;
@@ -820,7 +836,7 @@ static void send_draft(LinkApp* app) {
     payload[2] = channel;
     memcpy(&payload[3], &timestamp, 4);
     memcpy(&payload[7], text, len);
-    app->state = StSend;
+    link_set_state(app, StSend);
     send_frame(app, payload, (uint16_t)(7 + len));
     hist_add(app, channel, timestamp, shown);
 }
@@ -895,7 +911,7 @@ static void on_contacts_done(LinkApp* app) {
         app->contact_cursor = (uint8_t)(app->contact_count - 1);
     }
     furi_mutex_release(app->lock);
-    app->state = StIdle;
+    link_set_state(app, StIdle);
     paint(app);
     send_peek(app);
 }
@@ -926,7 +942,7 @@ static void on_no_more(LinkApp* app) {
         app->needs_radio = false;
         furi_mutex_release(app->lock);
     }
-    app->state = StIdle;
+    link_set_state(app, StIdle);
     paint(app);
     if(app->peek_again) send_peek(app);
 }
@@ -949,7 +965,7 @@ static void on_saved_or_sent(LinkApp* app) {
         furi_mutex_release(app->lock);
         paint(app);
     }
-    app->state = StIdle;
+    link_set_state(app, StIdle);
     if(app->peek_again) send_peek(app);
 }
 
@@ -958,7 +974,7 @@ static void on_radio_error(LinkApp* app) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         snprintf(app->notice, sizeof(app->notice), "Not saved");
         furi_mutex_release(app->lock);
-        app->state = StIdle;
+        link_set_state(app, StIdle);
         paint(app);
         return;
     }
@@ -966,7 +982,7 @@ static void on_radio_error(LinkApp* app) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         snprintf(app->notice, sizeof(app->notice), "Send failed");
         furi_mutex_release(app->lock);
-        app->state = StIdle;
+        link_set_state(app, StIdle);
         paint(app);
         return;
     }
@@ -974,7 +990,7 @@ static void on_radio_error(LinkApp* app) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         app->needs_radio = true;
         furi_mutex_release(app->lock);
-        app->state = StIdle;
+        link_set_state(app, StIdle);
         paint(app);
         return;
     }
@@ -982,7 +998,7 @@ static void on_radio_error(LinkApp* app) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         app->contacts_ready = true;
         furi_mutex_release(app->lock);
-        app->state = StIdle;
+        link_set_state(app, StIdle);
         paint(app);
         send_peek(app);
         return;
@@ -992,7 +1008,48 @@ static void on_radio_error(LinkApp* app) {
         scan_next_channel(app);
         return;
     }
-    app->state = StIdle;
+    link_set_state(app, StIdle);
+}
+
+// A missing reply must not leave the link busy. Peek timeouts are not treated as
+// "radio needs update" — that flag is for an explicit unsupported-command error.
+static void on_link_timeout(LinkApp* app) {
+    if(app->state == StIdle) return;
+
+    if(app->state == StPeek) {
+        link_set_state(app, StIdle);
+        paint(app);
+        if(app->peek_again) send_peek(app);
+        return;
+    }
+    if(app->state == StConnect) {
+        link_set_state(app, StIdle);
+        return;
+    }
+    if(app->state == StSend || app->state == StAdd) {
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        snprintf(app->notice, sizeof(app->notice), "Timed out");
+        furi_mutex_release(app->lock);
+        link_set_state(app, StIdle);
+        paint(app);
+        return;
+    }
+    if(app->state == StContacts) {
+        furi_mutex_acquire(app->lock, FuriWaitForever);
+        app->contacts_ready = true;
+        snprintf(app->notice, sizeof(app->notice), "Timed out");
+        furi_mutex_release(app->lock);
+        link_set_state(app, StIdle);
+        paint(app);
+        send_peek(app);
+        return;
+    }
+    if(app->state == StChannel) {
+        store_channel(app, app->scan_idx, "");
+        scan_next_channel(app);
+        return;
+    }
+    link_set_state(app, StIdle);
 }
 
 static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
@@ -1012,9 +1069,11 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         return;
     }
     if(kind == PKT_CONTACTS_START && app->state == StContacts) {
+        link_bump_wait(app);
         return;
     }
     if(kind == PKT_CONTACT && app->state == StContacts) {
+        link_bump_wait(app);
         on_contact_info(app, frame, len);
         return;
     }
@@ -1023,10 +1082,12 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         return;
     }
     if(kind == PKT_CONTACT_MSG || kind == PKT_CONTACT_MSG3) {
+        if(app->state == StPeek) link_bump_wait(app);
         on_contact_text(app, frame, len);
         return;
     }
     if(kind == PKT_CHANNEL_MSG || kind == PKT_CHANNEL_MSG3) {
+        if(app->state == StPeek) link_bump_wait(app);
         on_channel_text(app, frame, len);
         return;
     }
@@ -1092,7 +1153,7 @@ static void send_set_channel(LinkApp* app) {
     if(len > RADIO_NAME_LEN - 1) len = RADIO_NAME_LEN - 1;
     memcpy(&payload[2], name, len);
     memcpy(&payload[2 + RADIO_NAME_LEN], key, SECRET_LEN);
-    app->state = StAdd;
+    link_set_state(app, StAdd);
     send_frame(app, payload, sizeof(payload));
 }
 
@@ -1104,6 +1165,10 @@ static int32_t link_worker(void* ctx) {
         uint32_t now = furi_get_tick();
         if(!app->connected && now < next_try) {
             uint32_t left = next_try - now;
+            if(left < wait) wait = left;
+        }
+        if(app->wait_deadline && app->state != StIdle && now < app->wait_deadline) {
+            uint32_t left = app->wait_deadline - now;
             if(left < wait) wait = left;
         }
         uint32_t events = furi_thread_flags_wait(EvStop | EvRx | EvUi, FuriFlagWaitAny, wait);
@@ -1119,6 +1184,12 @@ static int32_t link_worker(void* ctx) {
             got = furi_stream_buffer_receive(app->rx_stream, buf, sizeof(buf), 0);
             for(size_t i = 0; i < got; i++) take_byte(app, buf[i]);
         } while(got > 0);
+
+        now = furi_get_tick();
+        if(app->wait_deadline && app->state != StIdle &&
+           (int32_t)(now - app->wait_deadline) >= 0) {
+            on_link_timeout(app);
+        }
 
         bool save_pending = false;
         bool send_pending = false;
@@ -1138,7 +1209,7 @@ static int32_t link_worker(void* ctx) {
 
         now = furi_get_tick();
         if(!app->connected && (int32_t)(now - next_try) >= 0) {
-            app->state = StConnect;
+            link_set_state(app, StConnect);
             send_app_start(app);
             next_try = now + 3000;
             paint(app);
@@ -1207,19 +1278,21 @@ int32_t meshcore_zero_app(void* p) {
     }
     view_dispatcher_run(app->view_dispatcher);
 
-    if(app->serial) {
-        furi_hal_serial_async_rx_stop(app->serial);
-        furi_hal_serial_deinit(app->serial);
-        furi_hal_serial_control_release(app->serial);
-    }
-    expansion_enable(expansion);
-    furi_record_close(RECORD_EXPANSION);
-
+    // Stop the worker before releasing UART so it cannot TX on a freed handle.
     if(app->worker) {
         furi_thread_flags_set(furi_thread_get_id(app->worker), EvStop);
         furi_thread_join(app->worker);
         furi_thread_free(app->worker);
+        app->worker = NULL;
     }
+    if(app->serial) {
+        furi_hal_serial_async_rx_stop(app->serial);
+        furi_hal_serial_deinit(app->serial);
+        furi_hal_serial_control_release(app->serial);
+        app->serial = NULL;
+    }
+    expansion_enable(expansion);
+    furi_record_close(RECORD_EXPANSION);
 
     view_dispatcher_remove_view(app->view_dispatcher, ViewType);
     view_dispatcher_remove_view(app->view_dispatcher, ViewKeyboard);
