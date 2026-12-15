@@ -58,6 +58,8 @@ Or from a Flipper firmware tree with `fbt`, with this folder placed under `appli
 
 The built app is `dist/meshcore_zero.fap`. `ufbt launch` builds it, installs it on a Flipper connected over USB, and starts it.
 
+GitHub Actions also builds the FAP on every push and pull request to `main`. Download `meshcore_zero.fap` from the workflow's artifacts.
+
 ## Usage
 
 1. Start **Meshcore Zero** from the GPIO category of the apps menu. The app turns on 5V and connects to the radio.
