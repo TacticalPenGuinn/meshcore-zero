@@ -11,18 +11,42 @@ jobs:
     name: ufbt release
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Build with ufbt
-        id: build-app
-        uses: flipperdevices/flipperzero-ufbt-action@v0.1
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
-          # Matches README: official firmware 1.5.1 (API 88.2).
-          sdk-channel: release
+          python-version: "3.12"
+
+      - name: Cache ufbt SDK and toolchain
+        uses: actions/cache@v5
+        with:
+          path: ~/.ufbt
+          key: ${{ runner.os }}-ufbt-release-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ufbt-release-
+
+      - name: Install ufbt
+        run: python3 -m pip install --upgrade ufbt
+
+      - name: Update SDK (release)
+        run: ufbt update --channel release
+
+      - name: Build FAP
+        id: build-app
+        run: |
+          set -euo pipefail
+          ufbt
+          API_VERSION="$(ufbt -s get_apiversion || echo 0.0)"
+          STATUS_JSON="$(ufbt status --json)"
+          TARGET="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target"])' <<<"$STATUS_JSON")"
+          VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<<"$STATUS_JSON")"
+          echo "api_version=$API_VERSION" >> "$GITHUB_OUTPUT"
+          echo "suffix=${TARGET}-api-${API_VERSION}-${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Upload FAP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ github.event.repository.name }}-${{ steps.build-app.outputs.suffix }}
-          path: ${{ steps.build-app.outputs.fap-artifacts }}
+          path: dist/*.fap
           if-no-files-found: error
