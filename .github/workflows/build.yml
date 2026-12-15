@@ -45,7 +45,7 @@ jobs:
           echo "suffix=${TARGET}-api-${API_VERSION}-${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Upload FAP artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ github.event.repository.name }}-${{ steps.build-app.outputs.suffix }}
           path: dist/*.fap
