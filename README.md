@@ -10,7 +10,7 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 
 - Turns on the Flipper's GPIO 5V, then connects to the Nibble companion.
 - Shows the node name from the radio's self-info frame.
-- Reads plain text and direct messages into a list of the last 12. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
+- Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command. Direct messages stay on the radio for the phone.
 - Left opens the eight channel slots already on the radio. OK opens a named channel and shows only that channel's messages. Up and Down scroll them. The next message goes to the open channel. OK on an empty slot asks whether the new channel is Public, a hashtag, or private, then writes it into that slot.
 - Leaves 5V on when you exit, so the radio stays up for the phone.
 
@@ -67,7 +67,40 @@ The built app is `dist/meshcore_zero.fap`. `ufbt launch` builds it, installs it 
 5. Press OK to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
 6. Press Back on the chat screen to exit. 5V stays on so the radio keeps running for the phone.
 
-![Composing "hello world" on the Public channel](photos/IMG_0350.jpg)
+### Buttons
+
+The bottom line of the screen is the hint for the screen you are on. `2/2  Up  L` means message 2 of 2, Up and Down scroll, and Left opens the channel list.
+
+| Screen | Key | What it does |
+| --- | --- | --- |
+| Chat | Up, Down | Scroll the open channel. A line that starts with `>` is one you sent. |
+| Chat | Left | Open slots 0 to 7. A star marks the channel you are reading. |
+| Chat | OK | Open the keyboard and write on this channel. |
+| Chat | Back | Leave the app. 5V stays on. |
+| Channel list | Up, Down | Move through the slots. The hint is `OK open  Back` on a named slot and `OK add   Back` on an empty one. |
+| Channel list | OK | Open that channel, or ask Public, Hashtag, or Private when the slot is empty. |
+| Channel list | Back | Close the list. The open channel stays the same. |
+| Type menu | OK | Public writes the shared channel. Hashtag and Private ask for a name. |
+| Type menu | Back | Return to the slot list without writing anything. |
+| Name prompt | Save | Write the channel into the empty slot you selected. |
+| Name prompt | Back | Return to the type menu. |
+| Keyboard | OK | Type the highlighted letter. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on `_` for a space. |
+| Keyboard | Save | Send the message, up to 40 characters. |
+| Keyboard | Back | A short press leaves without sending. Hold Back, or use the backspace key, to delete a letter. |
+
+### Examples
+
+Scrolling the `#test` channel. `>Test` is the message sent from the Flipper, and `2/2` is the last of the two messages kept for that channel.
+
+![Flipper on the #test channel, scrolled to its own message >Test at position 2 of 2](photos/example-scroll.jpg)
+
+A message that arrived on `#test`. The Flipper shows the text, and the radio's own screen shows the same channel and sender.
+
+![Flipper on #test showing PenGuinn: Test, with the radio screen showing the same message](photos/example-incoming.jpg)
+
+Writing the next message on `#test`. The title is the channel, and Save sends what is in the box.
+
+![Flipper keyboard composing Hello world on the #test channel](photos/example-keyboard.jpg)
 
 ## Startup crash fix
 
