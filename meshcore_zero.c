@@ -229,9 +229,15 @@ static void format_chat_title(char* dest, size_t size, bool dm, const char* name
     snprintf(dest, size, "%s", name && name[0] ? name : "Channel");
 }
 
-static void set_chat_buttons(LinkModel* out, bool channels, bool contacts) {
-    if(channels) snprintf(out->btn_left, sizeof(out->btn_left), "Ch");
-    if(contacts) snprintf(out->btn_right, sizeof(out->btn_right), "DM");
+static void set_channel_chat_buttons(LinkModel* out) {
+    snprintf(out->btn_left, sizeof(out->btn_left), "Ch");
+    snprintf(out->btn_center, sizeof(out->btn_center), "Write");
+    snprintf(out->btn_right, sizeof(out->btn_right), "DM");
+}
+
+static void set_dm_chat_buttons(LinkModel* out) {
+    // Left returns to the contact list; Right is unused on a DM thread.
+    snprintf(out->btn_left, sizeof(out->btn_left), "Back");
     snprintf(out->btn_center, sizeof(out->btn_center), "Write");
 }
 
@@ -425,6 +431,7 @@ static void build_list_screen(LinkApp* app, LinkModel* out) {
         sizeof(out->btn_center),
         "%s",
         app->channel[cursor].filled ? "Open" : "Add");
+    snprintf(out->btn_right, sizeof(out->btn_right), "Back");
 
     out->scroll_pos = cursor;
     out->scroll_total = CHAN_MAX;
@@ -432,6 +439,7 @@ static void build_list_screen(LinkApp* app, LinkModel* out) {
 
 static void build_contacts_screen(LinkApp* app, LinkModel* out) {
     memset(out, 0, sizeof(*out));
+    snprintf(out->btn_left, sizeof(out->btn_left), "Back");
     if(!app->contacts_ready) {
         snprintf(out->title, sizeof(out->title), "Contacts");
         snprintf(out->body1, sizeof(out->body1), "Loading...");
@@ -500,7 +508,7 @@ static void build_chat_screen(LinkApp* app, LinkModel* out) {
         }
         if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
         else set_msg_status(out, pos, count);
-        set_chat_buttons(out, false, true);
+        set_dm_chat_buttons(out);
         out->scroll_pos = pos;
         out->scroll_total = count;
         return;
@@ -524,7 +532,7 @@ static void build_chat_screen(LinkApp* app, LinkModel* out) {
     }
     if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
     else set_msg_status(out, pos, count);
-    set_chat_buttons(out, true, true);
+    set_channel_chat_buttons(out);
     out->scroll_pos = pos;
     out->scroll_total = count;
 }
@@ -577,17 +585,37 @@ static void link_draw(Canvas* canvas, void* ctx) {
     }
 }
 
+static bool open_contacts_list(LinkApp* app, bool* wake) {
+    app->list_open = false;
+    app->contacts_open = true;
+    app->notice[0] = '\0';
+    if(app->contact_count > 0 && app->contact_cursor >= app->contact_count) {
+        app->contact_cursor = (uint8_t)(app->contact_count - 1);
+    }
+    if(!app->contacts_ready) {
+        app->contacts_req = true;
+        *wake = true;
+    }
+    return true;
+}
+
 static bool on_back(LinkApp* app) {
     bool stay;
+    bool wake = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     if(app->contacts_open) {
+        // Leave contacts for the main channel chat.
         app->contacts_open = false;
+        app->dm_mode = false;
+        app->notice[0] = '\0';
         stay = true;
     } else if(app->list_open) {
         app->list_open = false;
+        app->notice[0] = '\0';
         stay = true;
     } else if(app->dm_mode) {
-        app->dm_mode = false;
+        // One level up: back to the contact list.
+        open_contacts_list(app, &wake);
         stay = true;
     } else {
         stay = false;
@@ -595,6 +623,7 @@ static bool on_back(LinkApp* app) {
     furi_mutex_release(app->lock);
     if(!stay) return false;
     paint(app);
+    if(wake) wake_worker(app);
     return true;
 }
 
@@ -627,41 +656,61 @@ static bool on_scroll(LinkApp* app, InputKey key) {
 
 static bool on_left(LinkApp* app) {
     bool connected;
+    bool wake = false;
+    bool redraw = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
     if(connected) {
-        app->contacts_open = false;
-        app->list_open = true;
-        app->list_cursor = app->open_idx;
-        app->notice[0] = '\0';
+        if(app->contacts_open) {
+            // Contacts Left "Back" → main channel chat.
+            app->contacts_open = false;
+            app->dm_mode = false;
+            app->notice[0] = '\0';
+            redraw = true;
+        } else if(app->list_open) {
+            // Left is unused on the channel list.
+        } else if(app->dm_mode) {
+            // DM Left "Back" → contact list.
+            open_contacts_list(app, &wake);
+            redraw = true;
+        } else {
+            // Channel chat Left "Ch" → channel list.
+            app->contacts_open = false;
+            app->list_open = true;
+            app->list_cursor = app->open_idx;
+            app->notice[0] = '\0';
+            redraw = true;
+        }
     }
     furi_mutex_release(app->lock);
-    if(connected) paint(app);
+    if(redraw) paint(app);
+    if(wake) wake_worker(app);
     return true;
 }
 
 static bool on_right(LinkApp* app) {
     bool connected;
     bool wake = false;
+    bool redraw = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
     if(connected) {
-        app->list_open = false;
-        app->contacts_open = true;
-        app->notice[0] = '\0';
-        if(app->contact_count > 0 && app->contact_cursor >= app->contact_count) {
-            app->contact_cursor = (uint8_t)(app->contact_count - 1);
-        }
-        if(!app->contacts_ready) {
-            app->contacts_req = true;
-            wake = true;
+        if(app->list_open) {
+            // Channel list Right "Back" → main channel chat.
+            app->list_open = false;
+            app->notice[0] = '\0';
+            redraw = true;
+        } else if(app->contacts_open || app->dm_mode) {
+            // Right is unused on contacts and DM threads.
+        } else {
+            // Channel chat Right "DM" → contact list.
+            open_contacts_list(app, &wake);
+            redraw = true;
         }
     }
     furi_mutex_release(app->lock);
-    if(connected) {
-        paint(app);
-        if(wake) wake_worker(app);
-    }
+    if(redraw) paint(app);
+    if(wake) wake_worker(app);
     return true;
 }
 
