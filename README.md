@@ -64,7 +64,7 @@ GitHub Actions also builds the FAP on every push and pull request to `main`. Dow
 ## Usage
 
 1. Start **Meshcore Zero** from the GPIO category of the apps menu. The app turns on 5V and connects to the radio.
-2. Once connected, the screen title is the open channel, starting with Public. Up and Down move through that channel's messages. The bottom line shows the place in that channel, such as `3/12`.
+2. Once connected, the screen title is the open channel, starting with Public. Direct messages use an `@name` title. Up and Down move through that channel's messages. The bottom line shows the place and nav hint, such as `3/12 OK L/R`.
 3. Press Left for the channel list. Up and Down move through slots 0 to 7. A star marks the channel you are reading. OK opens a named slot and shows its messages, newest first. Back returns without changing the channel.
 4. OK on an empty slot asks which type to add. Public writes the shared Public channel into that slot. Hashtag asks for a name, puts a # in front of it, and uses the key anyone can work out from that name. Private asks for a name and writes a random key that stays on the radio. A short Back on the name screen returns to the type list. A filled slot is left as it is.
 5. Press Right for contacts. The list comes from the radio, so the contact must already be known to the phone MeshCore app. OK opens that contact's DM thread. OK again opens the keyboard; Save sends the direct message. Back leaves the DM thread and returns to the channel.
@@ -73,16 +73,16 @@ GitHub Actions also builds the FAP on every push and pull request to `main`. Dow
 
 ### Buttons
 
-The bottom line of the screen is the hint for the screen you are on. `2/2 L R` means message 2 of 2, Left opens channels, and Right opens contacts.
+The bottom line of the screen is the hint for the screen you are on. `2/12 OK L/R` means message 2 of 12, OK writes, Left opens channels, and Right opens contacts. A DM title starts with `@`. Lists invert the selected row; a `*` marks the open channel or DM.
 
 | Screen | Key | What it does |
 | --- | --- | --- |
 | Chat | Up, Down | Scroll the open channel or DM. A line that starts with `>` is one you sent. |
-| Chat | Left | Open slots 0 to 7. A star marks the channel you are reading. |
-| Chat | Right | Open contacts from the radio. A star marks the open DM. |
+| Chat | Left | Open the channel list. |
+| Chat | Right | Open the contact list. |
 | Chat | OK | Open the keyboard and write on this channel or DM. |
 | Chat | Back | Leave a DM thread, or leave the app from a channel. 5V stays on. |
-| Channel list | Up, Down | Move through the slots. The hint is `OK open  Back` on a named slot and `OK add   Back` on an empty one. |
+| Channel list | Up, Down | Move through the slots. The hint is `OK open` on a named slot and `OK add` on an empty one. |
 | Channel list | OK | Open that channel, or ask Public, Hashtag, or Private when the slot is empty. |
 | Channel list | Back | Close the list. The open channel stays the same. |
 | Contact list | Up, Down | Move through contacts stored on the radio. |
