@@ -64,30 +64,32 @@ GitHub Actions also builds the FAP on every push and pull request to `main`. Dow
 ## Usage
 
 1. Start **Meshcore Zero** from the GPIO category of the apps menu. The app turns on 5V and connects to the radio.
-2. Once connected, the screen title is the open channel, starting with Public. Up and Down move through that channel's messages. The bottom line shows the place in that channel, such as `3/12`.
-3. Press Left for the channel list. Up and Down move through slots 0 to 7. A star marks the channel you are reading. OK opens a named slot and shows its messages, newest first. Back returns without changing the channel.
-4. OK on an empty slot asks which type to add. Public writes the shared Public channel into that slot. Hashtag asks for a name, puts a # in front of it, and uses the key anyone can work out from that name. Private asks for a name and writes a random key that stays on the radio. A short Back on the name screen returns to the type list. A filled slot is left as it is.
-5. Press Right for contacts. The list comes from the radio, so the contact must already be known to the phone MeshCore app. OK opens that contact's DM thread. OK again opens the keyboard; Save sends the direct message. Back leaves the DM thread and returns to the channel.
+2. Once connected, the screen title is the open channel, starting with Public. Direct messages use an `@name` title. Up and Down move through that channel's messages. Channel chat labels are Left **Ch**, OK **Write**, Right **DM**. A small `3/12` above the buttons is the message place when there is history.
+3. Press Left for the channel list. Up and Down move through slots 0 to 7. A star marks the channel you are reading. OK (**Open**) opens a named slot and shows its messages, newest first. Right **Back** (or the physical Back key) returns to the channel chat without changing the open channel.
+4. OK on an empty slot (**Add**) asks which type to add. Public writes the shared Public channel into that slot. Hashtag asks for a name, puts a # in front of it, and uses the key anyone can work out from that name. Private asks for a name and writes a random key that stays on the radio. A short Back on the name screen returns to the type list. A filled slot is left as it is.
+5. Press Right for contacts. The list comes from the radio, so the contact must already be known to the phone MeshCore app. Left **Back** returns to the channel chat. OK (**Open**) opens that contact's DM thread. On a DM thread, Left **Back** returns to the contact list; OK again opens the keyboard; Save sends the direct message.
 6. Press OK on a channel or DM thread to open the keyboard. Move with the D-pad and press OK to type a letter. The Save key sends the message, up to 40 characters. A short Back leaves without sending. Hold Back, or use the backspace key, to delete. The first letter is a capital. Hold OK on a letter for the other case. Hold OK on the underscore key to type a space.
 7. Press Back on the channel chat screen to exit. 5V stays on so the radio keeps running for the phone.
 
 ### Buttons
 
-The bottom line of the screen is the hint for the screen you are on. `2/2 L R` means message 2 of 2, Left opens channels, and Right opens contacts.
+The bottom of the screen uses Flipper's standard left / center / right button chrome, so each label sits next to the physical key it belongs to. Channel chat shows **Ch**, **Write**, and **DM**. The channel list shows **Open**/**Add** and Right **Back**. Contacts show Left **Back** and **Open**. A DM thread shows Left **Back** and **Write**. The physical Back key mirrors those Back labels (one level up). A DM title starts with `@`. Lists invert the selected row; a `*` marks the open channel or DM.
 
 | Screen | Key | What it does |
 | --- | --- | --- |
-| Chat | Up, Down | Scroll the open channel or DM. A line that starts with `>` is one you sent. |
-| Chat | Left | Open slots 0 to 7. A star marks the channel you are reading. |
-| Chat | Right | Open contacts from the radio. A star marks the open DM. |
-| Chat | OK | Open the keyboard and write on this channel or DM. |
-| Chat | Back | Leave a DM thread, or leave the app from a channel. 5V stays on. |
-| Channel list | Up, Down | Move through the slots. The hint is `OK open  Back` on a named slot and `OK add   Back` on an empty one. |
-| Channel list | OK | Open that channel, or ask Public, Hashtag, or Private when the slot is empty. |
-| Channel list | Back | Close the list. The open channel stays the same. |
+| Channel chat | Up, Down | Scroll the open channel. A line that starts with `>` is one you sent. |
+| Channel chat | Left | Open the channel list (hint **Ch**). |
+| Channel chat | Right | Open the contact list (hint **DM**). |
+| Channel chat | OK | Open the keyboard and write on this channel (hint **Write**). |
+| Channel chat | Back | Leave the app. 5V stays on. |
+| DM thread | Left / Back | Return to the contact list (hint **Back**). |
+| DM thread | OK | Open the keyboard and write the DM (hint **Write**). |
+| Channel list | Up, Down | Move through the slots. |
+| Channel list | OK | Open that channel (**Open**), or ask Public, Hashtag, or Private when the slot is empty (**Add**). |
+| Channel list | Right / Back | Close the list and return to channel chat. |
 | Contact list | Up, Down | Move through contacts stored on the radio. |
-| Contact list | OK | Open a DM thread with that contact. |
-| Contact list | Back | Close the list. |
+| Contact list | OK | Open a DM thread with that contact (**Open**). |
+| Contact list | Left / Back | Close the list and return to channel chat. |
 | Type menu | OK | Public writes the shared channel. Hashtag and Private ask for a name. |
 | Type menu | Back | Return to the slot list without writing anything. |
 | Name prompt | Save | Write the channel into the empty slot you selected. |
@@ -98,17 +100,29 @@ The bottom line of the screen is the hint for the screen you are on. `2/2 L R` m
 
 ### Examples
 
-Scrolling the `#test` channel. `>Test` is the message sent from the Flipper, and `2/2` is the last of the two messages kept for that channel.
+Connecting while the Flipper powers the radio and waits for self-info.
 
-![Flipper on the #test channel, scrolled to its own message >Test at position 2 of 2](photos/example-scroll.jpg)
+![Meshcore Zero connecting screen with Powering radio](photos/connecting.png)
 
-A message that arrived on `#test`. The Flipper shows the text, and the radio's own screen shows the same channel and sender.
+Public channel chat. Left **Ch**, OK **Write**, Right **DM**, with `9/9` above the buttons.
 
-![Flipper on #test showing PenGuinn: Test, with the radio screen showing the same message](photos/example-incoming.jpg)
+![Public channel showing PenGuinn: Hello! with Ch Write DM buttons](photos/channel-chat.png)
 
-Writing the next message on `#test`. The title is the channel, and Save sends what is in the box.
+Channel list. The open slot is marked with `*`. OK **Open**, Right **Back**.
 
-![Flipper keyboard composing Hello world on the #test channel](photos/example-keyboard.jpg)
+![Channels list with Public selected and Open Back buttons](photos/channels-list.png)
+
+Contact list. Left **Back**, OK **Open**.
+
+![Contacts list with PenGuinn selected and Back Open buttons](photos/contacts-list.png)
+
+A DM thread. Left **Back** returns to contacts. OK **Write** opens the keyboard.
+
+![DM thread @PenGuinn showing Go Flight 16! with Back Write buttons](photos/dm-thread.png)
+
+Composing a message. Save sends it.
+
+![Keyboard composing Go SpaceX with save highlighted](photos/keyboard.png)
 
 ## Startup crash fix
 

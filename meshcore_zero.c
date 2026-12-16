@@ -11,6 +11,7 @@
 #include <furi_hal_random.h>
 #include <expansion/expansion.h>
 #include <gui/gui.h>
+#include <gui/elements.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/text_input.h>
 #include <gui/view_dispatcher.h>
@@ -126,10 +127,19 @@ typedef struct {
 } NewChannel;
 
 typedef struct {
-    char line1[22];
-    char line2[22];
-    char line3[22];
-    char line4[22];
+    char title[22];
+    char body1[22];
+    char body2[22];
+    // Flipper-standard bottom chrome labels (empty = hidden).
+    char btn_left[8];
+    char btn_center[10];
+    char btn_right[8];
+    // Optional status above the buttons, e.g. "3/12" or a short notice.
+    char status[22];
+    // Bit0 = body1 selected, bit1 = body2 selected (inverted list row).
+    uint8_t hl_mask;
+    uint8_t scroll_pos;
+    uint8_t scroll_total;
 } LinkModel;
 
 typedef struct {
@@ -191,17 +201,50 @@ static const uint8_t PUBLIC_CHANNEL_KEY[SECRET_LEN] = {
     0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
 };
 
-static void set_lines(LinkApp* app, const char* a, const char* b, const char* c, const char* d) {
+static void set_screen(LinkApp* app, const LinkModel* src) {
     with_view_model(
         app->view,
         LinkModel * model,
-        {
-            snprintf(model->line1, sizeof(model->line1), "%s", a);
-            snprintf(model->line2, sizeof(model->line2), "%s", b);
-            snprintf(model->line3, sizeof(model->line3), "%s", c);
-            snprintf(model->line4, sizeof(model->line4), "%s", d);
-        },
+        { *model = *src; },
         true);
+}
+
+static void set_lines(LinkApp* app, const char* a, const char* b, const char* c, const char* d) {
+    LinkModel screen;
+    memset(&screen, 0, sizeof(screen));
+    snprintf(screen.title, sizeof(screen.title), "%s", a);
+    snprintf(screen.body1, sizeof(screen.body1), "%s", b);
+    snprintf(screen.body2, sizeof(screen.body2), "%s", c);
+    // Legacy path: one status line, no button chrome (Back is the physical key).
+    if(d && d[0]) snprintf(screen.status, sizeof(screen.status), "%s", d);
+    set_screen(app, &screen);
+}
+
+static void format_chat_title(char* dest, size_t size, bool dm, const char* name) {
+    if(dm) {
+        if(name && name[0] == '@') snprintf(dest, size, "%s", name);
+        else snprintf(dest, size, "@%s", name && name[0] ? name : "Direct");
+        return;
+    }
+    snprintf(dest, size, "%s", name && name[0] ? name : "Channel");
+}
+
+static void set_channel_chat_buttons(LinkModel* out) {
+    snprintf(out->btn_left, sizeof(out->btn_left), "Ch");
+    snprintf(out->btn_center, sizeof(out->btn_center), "Write");
+    snprintf(out->btn_right, sizeof(out->btn_right), "DM");
+}
+
+static void set_dm_chat_buttons(LinkModel* out) {
+    // Left returns to the contact list; Right is unused on a DM thread.
+    snprintf(out->btn_left, sizeof(out->btn_left), "Back");
+    snprintf(out->btn_center, sizeof(out->btn_center), "Write");
+}
+
+static void set_msg_status(LinkModel* out, uint8_t pos, uint8_t count) {
+    if(count > 0) {
+        snprintf(out->status, sizeof(out->status), "%u/%u", (unsigned)(pos + 1), (unsigned)count);
+    }
 }
 
 static void link_set_state(LinkApp* app, LinkState state) {
@@ -349,167 +392,230 @@ static uint32_t keyboard_back(void* ctx) {
     return ViewType;
 }
 
-static void format_slot_row(
-    char* dest,
-    size_t size,
-    uint8_t idx,
-    bool highlighted,
-    bool open,
-    const ChannelSlot* slot) {
+static void format_slot_row(char* dest, size_t size, uint8_t idx, bool open, const ChannelSlot* slot) {
     const char* label = slot->filled && slot->name[0] ? slot->name : "empty";
-    snprintf(dest, size, "%c%u %.12s%s", highlighted ? '>' : ' ', idx, label, open ? " *" : "");
+    snprintf(dest, size, "%u %.13s%s", idx, label, open ? "*" : "");
 }
 
-static void format_contact_row(
-    char* dest,
-    size_t size,
-    bool highlighted,
-    bool open,
-    const ContactSlot* slot) {
+static void format_contact_row(char* dest, size_t size, bool open, const ContactSlot* slot) {
     const char* label = slot->filled && slot->name[0] ? slot->name : "?";
-    snprintf(dest, size, "%c%.16s%s", highlighted ? '>' : ' ', label, open ? " *" : "");
+    snprintf(dest, size, "%.18s%s", label, open ? "*" : "");
 }
 
-static void fill_list_lines(LinkApp* app, char line[4][22]) {
-    uint8_t cursor = app->list_cursor;
-    for(int row = 0; row < 3; row++) {
-        int idx = (int)cursor + row - 1;
-        if(idx < 0 || idx >= CHAN_MAX) continue;
-        bool highlighted = idx == (int)cursor;
-        bool open = !app->dm_mode && idx == (int)app->open_idx;
-        format_slot_row(line[row], sizeof(line[row]), (uint8_t)idx, highlighted, open, &app->channel[idx]);
+static void build_list_screen(LinkApp* app, LinkModel* out) {
+    memset(out, 0, sizeof(*out));
+    uint8_t filled = 0;
+    for(uint8_t i = 0; i < CHAN_MAX; i++) {
+        if(app->channel[i].filled) filled++;
     }
-    // The row above slot 0 does not exist. Use it as the list title.
-    if(!line[0][0]) snprintf(line[0], sizeof(line[0]), "Channels");
+    snprintf(out->title, sizeof(out->title), "Channels %u/%u", (unsigned)filled, (unsigned)CHAN_MAX);
 
-    if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
-    else if(cursor < CHAN_MAX && app->channel[cursor].filled) snprintf(line[3], sizeof(line[3]), "OK open  Back");
-    else snprintf(line[3], sizeof(line[3]), "OK add   Back");
+    uint8_t cursor = app->list_cursor;
+    // Two-row window around the cursor keeps a fixed title line.
+    uint8_t first = cursor > 0 ? (uint8_t)(cursor - 1) : 0;
+    if(first + 1 >= CHAN_MAX) first = (uint8_t)(CHAN_MAX - 2);
+
+    bool open0 = !app->dm_mode && first == app->open_idx;
+    bool open1 = !app->dm_mode && (uint8_t)(first + 1) == app->open_idx;
+    format_slot_row(out->body1, sizeof(out->body1), first, open0, &app->channel[first]);
+    format_slot_row(
+        out->body2, sizeof(out->body2), (uint8_t)(first + 1), open1, &app->channel[first + 1]);
+    if(cursor == first) out->hl_mask |= 1;
+    if(cursor == first + 1) out->hl_mask |= 2;
+
+    if(app->notice[0]) {
+        snprintf(out->status, sizeof(out->status), "%s", app->notice);
+    }
+    snprintf(
+        out->btn_center,
+        sizeof(out->btn_center),
+        "%s",
+        app->channel[cursor].filled ? "Open" : "Add");
+    snprintf(out->btn_right, sizeof(out->btn_right), "Back");
+
+    out->scroll_pos = cursor;
+    out->scroll_total = CHAN_MAX;
 }
 
-static void fill_contact_lines(LinkApp* app, char line[4][22]) {
+static void build_contacts_screen(LinkApp* app, LinkModel* out) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->btn_left, sizeof(out->btn_left), "Back");
     if(!app->contacts_ready) {
-        snprintf(line[0], sizeof(line[0]), "Contacts");
-        snprintf(line[1], sizeof(line[1]), "Loading...");
-        snprintf(line[3], sizeof(line[3]), "Back");
+        snprintf(out->title, sizeof(out->title), "Contacts");
+        snprintf(out->body1, sizeof(out->body1), "Loading...");
         return;
     }
     if(app->contact_count == 0) {
-        snprintf(line[0], sizeof(line[0]), "Contacts");
-        snprintf(line[1], sizeof(line[1]), "No contacts yet");
-        snprintf(line[2], sizeof(line[2]), "Pair phone first");
-        snprintf(line[3], sizeof(line[3]), "Back");
+        snprintf(out->title, sizeof(out->title), "Contacts");
+        snprintf(out->body1, sizeof(out->body1), "No contacts yet");
+        snprintf(out->body2, sizeof(out->body2), "Add via phone app");
         return;
     }
 
     uint8_t cursor = app->contact_cursor;
     if(cursor >= app->contact_count) cursor = (uint8_t)(app->contact_count - 1);
-    for(int row = 0; row < 3; row++) {
-        int idx = (int)cursor + row - 1;
-        if(idx < 0 || idx >= (int)app->contact_count) continue;
-        bool highlighted = idx == (int)cursor;
-        bool open = app->dm_mode && idx == (int)app->dm_idx;
-        format_contact_row(line[row], sizeof(line[row]), highlighted, open, &app->contact[idx]);
-    }
-    if(!line[0][0]) snprintf(line[0], sizeof(line[0]), "Contacts");
+    snprintf(
+        out->title,
+        sizeof(out->title),
+        "Contacts %u/%u",
+        (unsigned)(cursor + 1),
+        (unsigned)app->contact_count);
 
-    if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
-    else snprintf(line[3], sizeof(line[3]), "OK DM    Back");
+    if(app->contact_count == 1) {
+        bool open = app->dm_mode && cursor == app->dm_idx;
+        format_contact_row(out->body1, sizeof(out->body1), open, &app->contact[0]);
+        out->hl_mask = 1;
+    } else {
+        uint8_t first = cursor > 0 ? (uint8_t)(cursor - 1) : 0;
+        if(first + 1 >= app->contact_count) first = (uint8_t)(app->contact_count - 2);
+        bool open0 = app->dm_mode && first == app->dm_idx;
+        bool open1 = app->dm_mode && (uint8_t)(first + 1) == app->dm_idx;
+        format_contact_row(out->body1, sizeof(out->body1), open0, &app->contact[first]);
+        format_contact_row(out->body2, sizeof(out->body2), open1, &app->contact[first + 1]);
+        if(cursor == first) out->hl_mask |= 1;
+        if(cursor == first + 1) out->hl_mask |= 2;
+    }
+
+    if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
+    snprintf(out->btn_center, sizeof(out->btn_center), "Open");
+
+    out->scroll_pos = cursor;
+    out->scroll_total = app->contact_count;
 }
 
-static void fill_chat_lines(LinkApp* app, char line[4][22]) {
+static void build_chat_screen(LinkApp* app, LinkModel* out) {
+    memset(out, 0, sizeof(*out));
     if(!app->connected) {
-        snprintf(line[0], sizeof(line[0]), "Meshcore Zero");
-        snprintf(line[1], sizeof(line[1]), "Waiting for node");
-        snprintf(line[2], sizeof(line[2]), "rx %lu bytes", (unsigned long)app->rx_bytes);
-        snprintf(line[3], sizeof(line[3]), "Back to exit");
+        snprintf(out->title, sizeof(out->title), "Meshcore Zero");
+        snprintf(out->body1, sizeof(out->body1), "Connecting...");
+        if(app->rx_bytes > 0) {
+            snprintf(out->body2, sizeof(out->body2), "rx %lu B", (unsigned long)app->rx_bytes);
+        } else {
+            snprintf(out->body2, sizeof(out->body2), "Powering radio");
+        }
         return;
     }
 
     if(app->dm_mode) {
-        const char* title = app->dm_name[0] ? app->dm_name : "Direct";
-        snprintf(line[0], sizeof(line[0]), "%s", title);
+        format_chat_title(out->title, sizeof(out->title), true, app->dm_name);
         uint8_t count = app->dm_log.count;
         uint8_t pos = app->dm_log.cursor;
         if(count > 0 && pos < count) {
-            split_two(app->dm_log.items[pos].text, line[1], line[2]);
-            if(!line[2][0]) snprintf(line[2], sizeof(line[2]), " ");
-            if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
-            else
-                snprintf(
-                    line[3],
-                    sizeof(line[3]),
-                    "%u/%u Up R",
-                    (unsigned)(pos + 1),
-                    (unsigned)count);
-            return;
+            split_two(app->dm_log.items[pos].text, out->body1, out->body2);
+            if(!out->body2[0]) snprintf(out->body2, sizeof(out->body2), " ");
+        } else {
+            snprintf(out->body1, sizeof(out->body1), "No messages yet");
         }
-        snprintf(line[1], sizeof(line[1]), "No DMs yet");
-        snprintf(line[2], sizeof(line[2]), "OK to write");
-        if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
-        else snprintf(line[3], sizeof(line[3]), "Right list OK");
+        if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
+        else set_msg_status(out, pos, count);
+        set_dm_chat_buttons(out);
+        out->scroll_pos = pos;
+        out->scroll_total = count;
         return;
     }
 
-    const char* title = app->channel_name;
-    if(!title[0]) title = app->node_name[0] ? app->node_name : "Channel";
-    snprintf(line[0], sizeof(line[0]), "%s", title);
+    const char* name = app->channel_name;
+    if(!name[0]) name = app->node_name[0] ? app->node_name : "Channel";
+    format_chat_title(out->title, sizeof(out->title), false, name);
 
     uint8_t idx = app->open_idx;
     uint8_t count = idx < CHAN_MAX ? app->log[idx].count : 0;
     uint8_t pos = idx < CHAN_MAX ? app->log[idx].cursor : 0;
     if(count > 0 && pos < count) {
-        split_two(app->log[idx].items[pos].text, line[1], line[2]);
-        if(!line[2][0]) snprintf(line[2], sizeof(line[2]), " ");
-        if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
-        else snprintf(line[3], sizeof(line[3]), "%u/%u L R", (unsigned)(pos + 1), (unsigned)count);
-        return;
+        split_two(app->log[idx].items[pos].text, out->body1, out->body2);
+        if(!out->body2[0]) snprintf(out->body2, sizeof(out->body2), " ");
+    } else if(app->needs_radio) {
+        snprintf(out->body1, sizeof(out->body1), "Radio needs update");
+        snprintf(out->body2, sizeof(out->body2), "to share history");
+    } else {
+        snprintf(out->body1, sizeof(out->body1), "No messages yet");
     }
-    if(app->needs_radio) {
-        snprintf(line[1], sizeof(line[1]), "Radio needs update");
-        snprintf(line[2], sizeof(line[2]), "to share history");
-        snprintf(line[3], sizeof(line[3]), "L list  R  OK");
-        return;
-    }
-    snprintf(line[1], sizeof(line[1]), "No messages yet");
-    snprintf(line[2], sizeof(line[2]), "%s", app->channel_name);
-    if(app->notice[0]) snprintf(line[3], sizeof(line[3]), "%s", app->notice);
-    else snprintf(line[3], sizeof(line[3]), "L list  R  OK");
+    if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
+    else set_msg_status(out, pos, count);
+    set_channel_chat_buttons(out);
+    out->scroll_pos = pos;
+    out->scroll_total = count;
 }
 
 static void paint(LinkApp* app) {
-    char line[4][22];
-    memset(line, 0, sizeof(line));
+    LinkModel screen;
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    if(app->contacts_open) fill_contact_lines(app, line);
-    else if(app->list_open) fill_list_lines(app, line);
-    else fill_chat_lines(app, line);
+    if(app->contacts_open) build_contacts_screen(app, &screen);
+    else if(app->list_open) build_list_screen(app, &screen);
+    else build_chat_screen(app, &screen);
     furi_mutex_release(app->lock);
-    set_lines(app, line[0], line[1], line[2], line[3]);
+    set_screen(app, &screen);
+}
+
+static void draw_body_row(Canvas* canvas, int32_t y, const char* text, bool selected) {
+    if(!text[0]) return;
+    if(selected) {
+        canvas_draw_box(canvas, 0, y - 9, 122, 11);
+        canvas_invert_color(canvas);
+        canvas_draw_str(canvas, 2, y, text);
+        canvas_invert_color(canvas);
+        return;
+    }
+    canvas_draw_str(canvas, 2, y, text);
 }
 
 static void link_draw(Canvas* canvas, void* ctx) {
     LinkModel* model = ctx;
     canvas_clear(canvas);
+
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str(canvas, 2, 12, model->line1);
+    canvas_draw_str(canvas, 2, 10, model->title);
+    canvas_draw_line(canvas, 0, 12, 128, 12);
+
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str(canvas, 2, 28, model->line2);
-    canvas_draw_str(canvas, 2, 42, model->line3);
-    canvas_draw_str(canvas, 2, 60, model->line4);
+    draw_body_row(canvas, 26, model->body1, (model->hl_mask & 1) != 0);
+    draw_body_row(canvas, 39, model->body2, (model->hl_mask & 2) != 0);
+
+    if(model->status[0]) {
+        canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignBottom, model->status);
+    }
+
+    // Match Flipper's usual bottom chrome: labels sit on the physical keys.
+    if(model->btn_left[0]) elements_button_left(canvas, model->btn_left);
+    if(model->btn_center[0]) elements_button_center(canvas, model->btn_center);
+    if(model->btn_right[0]) elements_button_right(canvas, model->btn_right);
+
+    if(model->scroll_total > 1) {
+        elements_scrollbar(canvas, model->scroll_pos, model->scroll_total);
+    }
+}
+
+static bool open_contacts_list(LinkApp* app, bool* wake) {
+    app->list_open = false;
+    app->contacts_open = true;
+    app->notice[0] = '\0';
+    if(app->contact_count > 0 && app->contact_cursor >= app->contact_count) {
+        app->contact_cursor = (uint8_t)(app->contact_count - 1);
+    }
+    if(!app->contacts_ready) {
+        app->contacts_req = true;
+        *wake = true;
+    }
+    return true;
 }
 
 static bool on_back(LinkApp* app) {
     bool stay;
+    bool wake = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     if(app->contacts_open) {
+        // Leave contacts for the main channel chat.
         app->contacts_open = false;
+        app->dm_mode = false;
+        app->notice[0] = '\0';
         stay = true;
     } else if(app->list_open) {
         app->list_open = false;
+        app->notice[0] = '\0';
         stay = true;
     } else if(app->dm_mode) {
-        app->dm_mode = false;
+        // One level up: back to the contact list.
+        open_contacts_list(app, &wake);
         stay = true;
     } else {
         stay = false;
@@ -517,6 +623,7 @@ static bool on_back(LinkApp* app) {
     furi_mutex_release(app->lock);
     if(!stay) return false;
     paint(app);
+    if(wake) wake_worker(app);
     return true;
 }
 
@@ -549,41 +656,61 @@ static bool on_scroll(LinkApp* app, InputKey key) {
 
 static bool on_left(LinkApp* app) {
     bool connected;
+    bool wake = false;
+    bool redraw = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
     if(connected) {
-        app->contacts_open = false;
-        app->list_open = true;
-        app->list_cursor = app->open_idx;
-        app->notice[0] = '\0';
+        if(app->contacts_open) {
+            // Contacts Left "Back" → main channel chat.
+            app->contacts_open = false;
+            app->dm_mode = false;
+            app->notice[0] = '\0';
+            redraw = true;
+        } else if(app->list_open) {
+            // Left is unused on the channel list.
+        } else if(app->dm_mode) {
+            // DM Left "Back" → contact list.
+            open_contacts_list(app, &wake);
+            redraw = true;
+        } else {
+            // Channel chat Left "Ch" → channel list.
+            app->contacts_open = false;
+            app->list_open = true;
+            app->list_cursor = app->open_idx;
+            app->notice[0] = '\0';
+            redraw = true;
+        }
     }
     furi_mutex_release(app->lock);
-    if(connected) paint(app);
+    if(redraw) paint(app);
+    if(wake) wake_worker(app);
     return true;
 }
 
 static bool on_right(LinkApp* app) {
     bool connected;
     bool wake = false;
+    bool redraw = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
     if(connected) {
-        app->list_open = false;
-        app->contacts_open = true;
-        app->notice[0] = '\0';
-        if(app->contact_count > 0 && app->contact_cursor >= app->contact_count) {
-            app->contact_cursor = (uint8_t)(app->contact_count - 1);
-        }
-        if(!app->contacts_ready) {
-            app->contacts_req = true;
-            wake = true;
+        if(app->list_open) {
+            // Channel list Right "Back" → main channel chat.
+            app->list_open = false;
+            app->notice[0] = '\0';
+            redraw = true;
+        } else if(app->contacts_open || app->dm_mode) {
+            // Right is unused on contacts and DM threads.
+        } else {
+            // Channel chat Right "DM" → contact list.
+            open_contacts_list(app, &wake);
+            redraw = true;
         }
     }
     furi_mutex_release(app->lock);
-    if(connected) {
-        paint(app);
-        if(wake) wake_worker(app);
-    }
+    if(redraw) paint(app);
+    if(wake) wake_worker(app);
     return true;
 }
 
