@@ -127,11 +127,16 @@ typedef struct {
 } NewChannel;
 
 typedef struct {
-    char line1[22];
-    char line2[22];
-    char line3[22];
-    char line4[22];
-    // Bit0 = line2 selected, bit1 = line3 selected (inverted list row).
+    char title[22];
+    char body1[22];
+    char body2[22];
+    // Flipper-standard bottom chrome labels (empty = hidden).
+    char btn_left[8];
+    char btn_center[10];
+    char btn_right[8];
+    // Optional status above the buttons, e.g. "3/12" or a short notice.
+    char status[22];
+    // Bit0 = body1 selected, bit1 = body2 selected (inverted list row).
     uint8_t hl_mask;
     uint8_t scroll_pos;
     uint8_t scroll_total;
@@ -196,53 +201,23 @@ static const uint8_t PUBLIC_CHANNEL_KEY[SECRET_LEN] = {
     0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
 };
 
-static void set_screen(
-    LinkApp* app,
-    const char* title,
-    const char* body1,
-    const char* body2,
-    const char* footer,
-    uint8_t hl_mask,
-    uint8_t scroll_pos,
-    uint8_t scroll_total) {
+static void set_screen(LinkApp* app, const LinkModel* src) {
     with_view_model(
         app->view,
         LinkModel * model,
-        {
-            snprintf(model->line1, sizeof(model->line1), "%s", title);
-            snprintf(model->line2, sizeof(model->line2), "%s", body1);
-            snprintf(model->line3, sizeof(model->line3), "%s", body2);
-            snprintf(model->line4, sizeof(model->line4), "%s", footer);
-            model->hl_mask = hl_mask;
-            model->scroll_pos = scroll_pos;
-            model->scroll_total = scroll_total;
-        },
+        { *model = *src; },
         true);
 }
 
 static void set_lines(LinkApp* app, const char* a, const char* b, const char* c, const char* d) {
-    set_screen(app, a, b, c, d, 0, 0, 0);
-}
-
-static void format_footer_nav(
-    char* dest,
-    size_t size,
-    uint8_t pos,
-    uint8_t count,
-    bool left,
-    bool right) {
-    if(count > 0) {
-        snprintf(
-            dest,
-            size,
-            "%u/%u OK %s%s",
-            (unsigned)(pos + 1),
-            (unsigned)count,
-            left ? "L" : "",
-            right ? (left ? "/R" : "R") : "");
-    } else {
-        snprintf(dest, size, "OK write %s%s", left ? "L" : "", right ? (left ? "/R" : "R") : "");
-    }
+    LinkModel screen;
+    memset(&screen, 0, sizeof(screen));
+    snprintf(screen.title, sizeof(screen.title), "%s", a);
+    snprintf(screen.body1, sizeof(screen.body1), "%s", b);
+    snprintf(screen.body2, sizeof(screen.body2), "%s", c);
+    // Legacy path: one status line, no button chrome (Back is the physical key).
+    if(d && d[0]) snprintf(screen.status, sizeof(screen.status), "%s", d);
+    set_screen(app, &screen);
 }
 
 static void format_chat_title(char* dest, size_t size, bool dm, const char* name) {
@@ -252,6 +227,18 @@ static void format_chat_title(char* dest, size_t size, bool dm, const char* name
         return;
     }
     snprintf(dest, size, "%s", name && name[0] ? name : "Channel");
+}
+
+static void set_chat_buttons(LinkModel* out, bool channels, bool contacts) {
+    if(channels) snprintf(out->btn_left, sizeof(out->btn_left), "Ch");
+    if(contacts) snprintf(out->btn_right, sizeof(out->btn_right), "DM");
+    snprintf(out->btn_center, sizeof(out->btn_center), "Write");
+}
+
+static void set_msg_status(LinkModel* out, uint8_t pos, uint8_t count) {
+    if(count > 0) {
+        snprintf(out->status, sizeof(out->status), "%u/%u", (unsigned)(pos + 1), (unsigned)count);
+    }
 }
 
 static void link_set_state(LinkApp* app, LinkState state) {
@@ -409,17 +396,7 @@ static void format_contact_row(char* dest, size_t size, bool open, const Contact
     snprintf(dest, size, "%.18s%s", label, open ? "*" : "");
 }
 
-typedef struct {
-    char title[22];
-    char body1[22];
-    char body2[22];
-    char footer[22];
-    uint8_t hl_mask;
-    uint8_t scroll_pos;
-    uint8_t scroll_total;
-} ScreenCopy;
-
-static void build_list_screen(LinkApp* app, ScreenCopy* out) {
+static void build_list_screen(LinkApp* app, LinkModel* out) {
     memset(out, 0, sizeof(*out));
     uint8_t filled = 0;
     for(uint8_t i = 0; i < CHAN_MAX; i++) {
@@ -440,27 +417,30 @@ static void build_list_screen(LinkApp* app, ScreenCopy* out) {
     if(cursor == first) out->hl_mask |= 1;
     if(cursor == first + 1) out->hl_mask |= 2;
 
-    if(app->notice[0]) snprintf(out->footer, sizeof(out->footer), "%s", app->notice);
-    else if(app->channel[cursor].filled) snprintf(out->footer, sizeof(out->footer), "OK open   Back");
-    else snprintf(out->footer, sizeof(out->footer), "OK add    Back");
+    if(app->notice[0]) {
+        snprintf(out->status, sizeof(out->status), "%s", app->notice);
+    }
+    snprintf(
+        out->btn_center,
+        sizeof(out->btn_center),
+        "%s",
+        app->channel[cursor].filled ? "Open" : "Add");
 
     out->scroll_pos = cursor;
     out->scroll_total = CHAN_MAX;
 }
 
-static void build_contacts_screen(LinkApp* app, ScreenCopy* out) {
+static void build_contacts_screen(LinkApp* app, LinkModel* out) {
     memset(out, 0, sizeof(*out));
     if(!app->contacts_ready) {
         snprintf(out->title, sizeof(out->title), "Contacts");
         snprintf(out->body1, sizeof(out->body1), "Loading...");
-        snprintf(out->footer, sizeof(out->footer), "Back");
         return;
     }
     if(app->contact_count == 0) {
         snprintf(out->title, sizeof(out->title), "Contacts");
         snprintf(out->body1, sizeof(out->body1), "No contacts yet");
         snprintf(out->body2, sizeof(out->body2), "Add via phone app");
-        snprintf(out->footer, sizeof(out->footer), "Back");
         return;
     }
 
@@ -488,14 +468,14 @@ static void build_contacts_screen(LinkApp* app, ScreenCopy* out) {
         if(cursor == first + 1) out->hl_mask |= 2;
     }
 
-    if(app->notice[0]) snprintf(out->footer, sizeof(out->footer), "%s", app->notice);
-    else snprintf(out->footer, sizeof(out->footer), "OK open   Back");
+    if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
+    snprintf(out->btn_center, sizeof(out->btn_center), "Open");
 
     out->scroll_pos = cursor;
     out->scroll_total = app->contact_count;
 }
 
-static void build_chat_screen(LinkApp* app, ScreenCopy* out) {
+static void build_chat_screen(LinkApp* app, LinkModel* out) {
     memset(out, 0, sizeof(*out));
     if(!app->connected) {
         snprintf(out->title, sizeof(out->title), "Meshcore Zero");
@@ -505,7 +485,6 @@ static void build_chat_screen(LinkApp* app, ScreenCopy* out) {
         } else {
             snprintf(out->body2, sizeof(out->body2), "Powering radio");
         }
-        snprintf(out->footer, sizeof(out->footer), "Back to exit");
         return;
     }
 
@@ -518,10 +497,10 @@ static void build_chat_screen(LinkApp* app, ScreenCopy* out) {
             if(!out->body2[0]) snprintf(out->body2, sizeof(out->body2), " ");
         } else {
             snprintf(out->body1, sizeof(out->body1), "No messages yet");
-            snprintf(out->body2, sizeof(out->body2), "Say hello");
         }
-        if(app->notice[0]) snprintf(out->footer, sizeof(out->footer), "%s", app->notice);
-        else format_footer_nav(out->footer, sizeof(out->footer), pos, count, false, true);
+        if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
+        else set_msg_status(out, pos, count);
+        set_chat_buttons(out, false, true);
         out->scroll_pos = pos;
         out->scroll_total = count;
         return;
@@ -542,33 +521,26 @@ static void build_chat_screen(LinkApp* app, ScreenCopy* out) {
         snprintf(out->body2, sizeof(out->body2), "to share history");
     } else {
         snprintf(out->body1, sizeof(out->body1), "No messages yet");
-        snprintf(out->body2, sizeof(out->body2), "OK to write");
     }
-    if(app->notice[0]) snprintf(out->footer, sizeof(out->footer), "%s", app->notice);
-    else format_footer_nav(out->footer, sizeof(out->footer), pos, count, true, true);
+    if(app->notice[0]) snprintf(out->status, sizeof(out->status), "%s", app->notice);
+    else set_msg_status(out, pos, count);
+    set_chat_buttons(out, true, true);
     out->scroll_pos = pos;
     out->scroll_total = count;
 }
 
 static void paint(LinkApp* app) {
-    ScreenCopy screen;
+    LinkModel screen;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     if(app->contacts_open) build_contacts_screen(app, &screen);
     else if(app->list_open) build_list_screen(app, &screen);
     else build_chat_screen(app, &screen);
     furi_mutex_release(app->lock);
-    set_screen(
-        app,
-        screen.title,
-        screen.body1,
-        screen.body2,
-        screen.footer,
-        screen.hl_mask,
-        screen.scroll_pos,
-        screen.scroll_total);
+    set_screen(app, &screen);
 }
 
 static void draw_body_row(Canvas* canvas, int32_t y, const char* text, bool selected) {
+    if(!text[0]) return;
     if(selected) {
         canvas_draw_box(canvas, 0, y - 9, 122, 11);
         canvas_invert_color(canvas);
@@ -584,15 +556,21 @@ static void link_draw(Canvas* canvas, void* ctx) {
     canvas_clear(canvas);
 
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str(canvas, 2, 10, model->line1);
+    canvas_draw_str(canvas, 2, 10, model->title);
     canvas_draw_line(canvas, 0, 12, 128, 12);
 
     canvas_set_font(canvas, FontSecondary);
-    draw_body_row(canvas, 26, model->line2, (model->hl_mask & 1) != 0);
-    draw_body_row(canvas, 39, model->line3, (model->hl_mask & 2) != 0);
+    draw_body_row(canvas, 26, model->body1, (model->hl_mask & 1) != 0);
+    draw_body_row(canvas, 39, model->body2, (model->hl_mask & 2) != 0);
 
-    canvas_draw_line(canvas, 0, 50, 128, 50);
-    canvas_draw_str(canvas, 2, 61, model->line4);
+    if(model->status[0]) {
+        canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignBottom, model->status);
+    }
+
+    // Match Flipper's usual bottom chrome: labels sit on the physical keys.
+    if(model->btn_left[0]) elements_button_left(canvas, model->btn_left);
+    if(model->btn_center[0]) elements_button_center(canvas, model->btn_center);
+    if(model->btn_right[0]) elements_button_right(canvas, model->btn_right);
 
     if(model->scroll_total > 1) {
         elements_scrollbar(canvas, model->scroll_pos, model->scroll_total);
