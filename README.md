@@ -100,17 +100,29 @@ The bottom of the screen uses Flipper's standard left / center / right button ch
 
 ### Examples
 
-Scrolling the `#test` channel. `>Test` is the message sent from the Flipper, and `2/2` is the last of the two messages kept for that channel.
+Connecting while the Flipper powers the radio and waits for self-info.
 
-![Flipper on the #test channel, scrolled to its own message >Test at position 2 of 2](photos/example-scroll.jpg)
+![Meshcore Zero connecting screen with Powering radio](photos/connecting.png)
 
-A message that arrived on `#test`. The Flipper shows the text, and the radio's own screen shows the same channel and sender.
+Public channel chat. Left **Ch**, OK **Write**, Right **DM**, with `9/9` above the buttons.
 
-![Flipper on #test showing PenGuinn: Test, with the radio screen showing the same message](photos/example-incoming.jpg)
+![Public channel showing PenGuinn: Hello! with Ch Write DM buttons](photos/channel-chat.png)
 
-Writing the next message on `#test`. The title is the channel, and Save sends what is in the box.
+Channel list. The open slot is marked with `*`. OK **Open**, Right **Back**.
 
-![Flipper keyboard composing Hello world on the #test channel](photos/example-keyboard.jpg)
+![Channels list with Public selected and Open Back buttons](photos/channels-list.png)
+
+Contact list. Left **Back**, OK **Open**.
+
+![Contacts list with PenGuinn selected and Back Open buttons](photos/contacts-list.png)
+
+A DM thread. Left **Back** returns to contacts. OK **Write** opens the keyboard.
+
+![DM thread @PenGuinn showing Go Flight 16! with Back Write buttons](photos/dm-thread.png)
+
+Composing a message. Save sends it.
+
+![Keyboard composing Go SpaceX with save highlighted](photos/keyboard.png)
 
 ## Startup crash fix
 
