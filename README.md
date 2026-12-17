@@ -61,7 +61,13 @@ Or from a Flipper firmware tree with `fbt`, with this folder placed under `appli
 
 The built app is `dist/meshcore_zero.fap`. `ufbt launch` builds it, installs it on a Flipper connected over USB, and starts it.
 
-GitHub Actions also builds the FAP on every push and pull request to `main`. Download `meshcore_zero.fap` from the workflow's artifacts.
+GitHub Actions builds the FAP on every push and pull request to `main`, and publishes a GitHub Release:
+
+- **Push / merge to `main`** → updates rolling release tag `meshcore-zero-latest` with `meshcore-zero-latest.fap`
+- **Tag `v*`** (for example `v0.7`) → versioned release with `meshcore_zero-v0.7.fap`
+- **Actions → Build FAP → Run workflow** → same publish path (optional custom tag)
+
+Workflow artifacts still appear on each run (they expire). Prefer **Releases** for a durable FAP download.
 
 ## Usage
 

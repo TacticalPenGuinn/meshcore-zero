@@ -1,9 +1,30 @@
 name: Build FAP
 
+# Builds meshcore_zero.fap with ufbt (artifact always; GitHub Release on demand / tags / main).
+#
+# Releases were previously manual (v0.4, v0.5). Push/PR only uploaded Actions artifacts,
+# which expire — so later versions never appeared under Releases.
+
 on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub Release with the FAP
+        type: boolean
+        default: true
+      release_tag:
+        description: "Release tag (empty = meshcore-zero-YYYYMMDD-<shortsha>)"
+        type: string
+        required: false
+        default: ""
   push:
     branches: [main]
+    tags:
+      - "v*"
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -43,10 +64,92 @@ jobs:
           VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<<"$STATUS_JSON")"
           echo "api_version=$API_VERSION" >> "$GITHUB_OUTPUT"
           echo "suffix=${TARGET}-api-${API_VERSION}-${VERSION}" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          cp dist/meshcore_zero.fap out/meshcore_zero.fap
+          ls -la out dist
 
       - name: Upload FAP artifact
         uses: actions/upload-artifact@v6
         with:
           name: ${{ github.event.repository.name }}-${{ steps.build-app.outputs.suffix }}
-          path: dist/*.fap
+          path: |
+            dist/*.fap
+            out/meshcore_zero.fap
           if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    name: GitHub Release
+    # Publish when: Run workflow (publish_release), version tag, or push to main.
+    # (Earlier: main pushes only built artifacts — no Releases after the manual v0.5.)
+    if: >
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release) ||
+      (github.event_name == 'push' && (
+        startsWith(github.ref, 'refs/tags/v') ||
+        github.ref == 'refs/heads/main'
+      ))
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download FAP artifact
+        uses: actions/download-artifact@v6
+        with:
+          pattern: ${{ github.event.repository.name }}-*
+          merge-multiple: true
+          path: out
+
+      - name: Resolve release tag, title, and asset name
+        id: meta
+        run: |
+          set -euo pipefail
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          FAP_SRC="$(find out -name '*.fap' -type f | head -n 1)"
+          if [[ -z "${FAP_SRC}" ]]; then
+            echo "No .fap in artifact download" >&2
+            ls -laR out >&2 || true
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            TITLE="Meshcore Zero ${TAG}"
+            ASSET="meshcore_zero-${TAG}.fap"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG="meshcore-zero-latest"
+            TITLE="Meshcore Zero (latest)"
+            ASSET="meshcore_zero-latest.fap"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+            TITLE="Meshcore Zero ${TAG}"
+            ASSET="meshcore_zero-${TAG}.fap"
+          else
+            TAG="meshcore-zero-$(date -u +%Y%m%d)-${SHORT_SHA}"
+            TITLE="Meshcore Zero ${TAG}"
+            ASSET="meshcore_zero-${TAG}.fap"
+          fi
+          cp "${FAP_SRC}" "out/${ASSET}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          body: |
+            Meshcore Zero Flipper FAP (`meshcore_zero`).
+
+            - **${{ steps.meta.outputs.asset }}** — install to `SD:/apps/GPIO/` or via qFlipper
+
+            Built from commit `${{ github.sha }}` (`${{ steps.meta.outputs.short_sha }}`) on `${{ github.ref_name }}`.
+            Official Flipper firmware 1.5.1 release SDK (API 88.2), target f7.
+          files: out/${{ steps.meta.outputs.asset }}
+          draft: false
+          make_latest: true
+          fail_on_unmatched_files: true
