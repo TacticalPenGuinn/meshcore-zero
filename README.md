@@ -8,7 +8,8 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 
 ## What it does
 
-- Turns on the Flipper's GPIO 5V (via the power service), then connects to the Nibble companion. Soft-fails with a clear screen if 5V cannot come up.
+- Turns on the Flipper's GPIO 5V (via the power service), then connects to the Nibble companion. Soft-fails with a clear screen if 5V cannot come up. If the radio never answers, shows **Retry** instead of looping forever.
+- Writes startup breadcrumbs to the SD card (`/ext/apps_data/meshcore_zero/boot.log`) so a battery-only crash can be diagnosed without live USB logs.
 - Shows the node name from the radio's self-info frame.
 - Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
 - Left opens the eight channel slots already on the radio. OK opens a named channel and shows only that channel's messages. Up and Down scroll them. The next message goes to the open channel. OK on an empty slot asks whether the new channel is Public, a hashtag, or private, then writes it into that slot.
@@ -134,7 +135,25 @@ Composing a message. Save sends it.
 
 ## Startup crash fix
 
-Starting the app used to crash the Flipper with `furi_check failed` when GPIO 5V was off and USB was unplugged (battery only). Enabling 5V made the Nibble's UART twitch; expansion detection treated that as a module, took USART, and the expansion worker hit `furi_check` on a failed acquire. The app now disables expansion detection, claims USART first, then asks the power service to enable GPIO 5V (OTG). If 5V still is not available it soft-fails with a clear screen instead of crashing. 5V stays requested on exit so the radio keeps running for the phone.
+Starting the app used to crash the Flipper with `furi_check failed` when GPIO 5V was off and USB was unplugged (battery only). Enabling OTG on battery can remount the SD card; that reloads expansion settings and re-arms USART detection while the app holds the port (see [flipperzero-firmware#4531](https://github.com/flipperdevices/flipperzero-firmware/issues/4531)). The expansion worker then hits `furi_check` on a failed acquire.
+
+The app now: disables expansion → enables 5V via the power service → waits for settle → disables expansion again → claims USART (with retries) → keeps re-disabling expansion while running. If 5V never comes up it soft-fails. If the radio never answers it shows **Retry**. 5V stays requested on exit so the radio keeps running for the phone.
+
+### Offline crash breadcrumbs (no live USB)
+
+Stock firmware does not write `furi_check` details to the SD card. This app writes step markers to:
+
+`/ext/apps_data/meshcore_zero/boot.log`
+
+After a crash:
+
+1. Plug USB back in (or remove the SD card).
+2. Open that file (qFlipper file manager, or mount the SD elsewhere).
+3. The **last line** is the last step that completed before the reboot.
+
+Useful steps: `otg_enable`, `otg_ok_settle`, `uart_acquire`, `uart_ready`, `connect_give_up`, `exit`.
+
+Best live capture without Flipper USB (needs hardware): a Flipper **Developer Board** on the GPIO debug UART, with the Nibble still on USART — that can log through boot/crash/reboot while the Flipper runs on battery.
 
 ## License
 
