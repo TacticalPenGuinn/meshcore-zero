@@ -13,6 +13,7 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 - Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
 - Left opens the eight channel slots already on the radio. OK opens a named channel and shows only that channel's messages. Up and Down scroll them. The next message goes to the open channel. OK on an empty slot asks whether the new channel is Public, a hashtag, or private, then writes it into that slot.
 - Right opens contacts already stored on the radio (from the phone app). OK opens a direct-message thread with that contact. OK again opens the keyboard; Save sends a DM. Reading still leaves the radio's queue for the phone.
+- While connected, sends the Flipper battery percent (and millivolts) to the radio over UART every ~20s so the Nibble UI can show host charge instead of empty. Needs the Nibble companion build that understands `CMD_SET_HOST_BATTERY` (68).
 - Leaves 5V on when you exit, so the radio stays up for the phone.
 
 ## Hardware
@@ -36,10 +37,11 @@ Power the Nibble from Flipper pin 1 only after the app has turned GPIO 5V on. Do
 
 ## Radio firmware
 
-The Nibble runs a MeshCore 1.19.0 companion build (tag `companion-v1.19.0`, build environment `nibble_zero_connect_companion_radio_ble_flipper_`). Official MeshCore releases skip this board.
+The Nibble runs a MeshCore 1.19.0 companion build (tag `companion-v1.19.0`, build environment `nibble_zero_connect_companion_radio_ble_flipper_`). Official MeshCore releases skip this board. Source of truth: [TacticalPenGuinn/MeshCore](https://github.com/TacticalPenGuinn/MeshCore) branch `nibble-zero-flipper`.
 
 - It keeps Bluetooth for the phone and adds the Flipper UART (`SERIAL_RX=44`, `SERIAL_TX=43`).
 - GPIO1, the user button, has an internal pull-up. Without it the pin floats, looks held, and the radio drops into CLI rescue, so the phone cannot connect.
+- `CMD_PEEK_RECENT` (67) lets the Flipper read recent texts without draining the phone queue. `CMD_SET_HOST_BATTERY` (68) accepts Flipper percent (+ optional mV) for the radio battery icon (fresh ~90s).
 - The mesh region in use is US. The phone app sets that after pairing.
 - The public advert name used for this node is `FLIPPERMESH!`.
 
