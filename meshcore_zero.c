@@ -8,6 +8,7 @@
 
 #include <furi.h>
 #include <furi_hal.h>
+#include <furi_hal_power.h>
 #include <furi_hal_random.h>
 #include <expansion/expansion.h>
 #include <gui/gui.h>
@@ -31,6 +32,8 @@
 #define CMD_GET_CHANNEL       31
 #define CMD_SET_CHANNEL       32
 #define CMD_PEEK_RECENT       67
+// Flipper → radio: host battery for the Nibble UI (radio freshness ~90s).
+#define CMD_SET_HOST_BATTERY  68
 
 #define HIST_MAX          12
 #define CHAN_MAX          8
@@ -42,6 +45,8 @@
 #define CONTACT_FRAME_MIN 148
 // Radio replies that never arrive would leave the link busy forever.
 #define LINK_TIMEOUT_MS   4000
+// Keep host battery fresh on the radio (window is 90s).
+#define HOST_BATT_INTERVAL_MS 20000
 
 #define PKT_OK             0x00
 #define PKT_ERR            0x01
@@ -160,8 +165,10 @@ typedef struct {
     bool contacts_req;
     bool peek_again;
     bool needs_radio;
+    bool host_batt_now;
     LinkState state;
     uint32_t wait_deadline;
+    uint32_t host_batt_next;
     uint32_t rx_bytes;
     FrameParse parse;
     uint16_t frame_len;
@@ -857,6 +864,27 @@ static void send_peek(LinkApp* app) {
     send_frame(app, payload, sizeof(payload));
 }
 
+// Fire-and-forget: OK/ERR is ignored so this never steals the link state.
+static void send_host_battery(LinkApp* app) {
+    uint8_t pct = furi_hal_power_get_pct();
+    if(pct > 100) pct = 100;
+    float volts = furi_hal_power_get_battery_voltage(FuriHalPowerICFuelGauge);
+    uint16_t mv = 0;
+    if(volts > 0.0f) {
+        uint32_t scaled = (uint32_t)(volts * 1000.0f + 0.5f);
+        if(scaled > 0xFFFF) scaled = 0xFFFF;
+        mv = (uint16_t)scaled;
+    }
+    uint8_t payload[4];
+    payload[0] = CMD_SET_HOST_BATTERY;
+    payload[1] = pct;
+    payload[2] = (uint8_t)(mv & 0xFF);
+    payload[3] = (uint8_t)((mv >> 8) & 0xFF);
+    send_frame(app, payload, sizeof(payload));
+    app->host_batt_now = false;
+    app->host_batt_next = furi_get_tick() + HOST_BATT_INTERVAL_MS;
+}
+
 static void send_get_contacts(LinkApp* app) {
     uint8_t payload[1] = {CMD_GET_CONTACTS};
     furi_mutex_acquire(app->lock, FuriWaitForever);
@@ -993,6 +1021,7 @@ static void on_self_info(LinkApp* app, const uint8_t* frame, uint16_t len) {
     snprintf(app->node_name, sizeof(app->node_name), "%s", name);
     snprintf(app->channel_name, sizeof(app->channel_name), "Public");
     app->connected = true;
+    app->host_batt_now = true;
     furi_mutex_release(app->lock);
     paint(app);
     send_get_channel(app, 0);
@@ -1321,10 +1350,12 @@ static int32_t link_worker(void* ctx) {
         bool save_pending = false;
         bool send_pending = false;
         bool contacts_pending = false;
+        bool batt_now = false;
         furi_mutex_acquire(app->lock, FuriWaitForever);
         save_pending = app->new_channel.save_pending;
         send_pending = app->send_req;
         contacts_pending = app->contacts_req;
+        batt_now = app->host_batt_now;
         furi_mutex_release(app->lock);
         // A peek or contacts reply owns the link until it finishes. The flags stay
         // set and the next idle pass writes the channel, DM, or message.
@@ -1332,6 +1363,13 @@ static int32_t link_worker(void* ctx) {
             if(save_pending) send_set_channel(app);
             else if(send_pending) send_draft(app);
             else if(contacts_pending) send_get_contacts(app);
+        }
+
+        now = furi_get_tick();
+        // Host battery is fire-and-forget; send after connect and every ~20s.
+        if(app->connected && app->serial &&
+           (batt_now || (int32_t)(now - app->host_batt_next) >= 0)) {
+            send_host_battery(app);
         }
 
         now = furi_get_tick();
