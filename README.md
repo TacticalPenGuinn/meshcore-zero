@@ -8,7 +8,7 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 
 ## What it does
 
-- Turns on the Flipper's GPIO 5V, then connects to the Nibble companion.
+- Turns on the Flipper's GPIO 5V (via the power service), then connects to the Nibble companion. Soft-fails with a clear screen if 5V cannot come up.
 - Shows the node name from the radio's self-info frame.
 - Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
 - Left opens the eight channel slots already on the radio. OK opens a named channel and shows only that channel's messages. Up and Down scroll them. The next message goes to the open channel. OK on an empty slot asks whether the new channel is Public, a hashtag, or private, then writes it into that slot.
@@ -134,7 +134,7 @@ Composing a message. Save sends it.
 
 ## Startup crash fix
 
-Starting the app used to crash the Flipper with `furi_check failed` unless 5V was already on. Enabling 5V made the Nibble's UART line twitch, the Flipper treated that as an expansion module and took the serial port, and the app then failed its check when it tried to acquire the port. The app now turns expansion detection off before it enables 5V, and turns it back on when it exits.
+Starting the app used to crash the Flipper with `furi_check failed` when GPIO 5V was off and USB was unplugged (battery only). Enabling 5V made the Nibble's UART twitch; expansion detection treated that as a module, took USART, and the expansion worker hit `furi_check` on a failed acquire. The app now disables expansion detection, claims USART first, then asks the power service to enable GPIO 5V (OTG). If 5V still is not available it soft-fails with a clear screen instead of crashing. 5V stays requested on exit so the radio keeps running for the phone.
 
 ## License
 

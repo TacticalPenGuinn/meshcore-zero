@@ -11,12 +11,18 @@
 #include <furi_hal_power.h>
 #include <furi_hal_random.h>
 #include <expansion/expansion.h>
+#include <power/power_service/power.h>
 #include <gui/gui.h>
 #include <gui/elements.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/text_input.h>
 #include <gui/view_dispatcher.h>
 #include <gui/view.h>
+
+// USB feeds GPIO pin 1 directly above this; OTG boost is for battery-only.
+#define USB_VBUS_5V_THRESHOLD 4.5f
+#define OTG_ENABLE_ATTEMPTS   10
+#define OTG_ENABLE_DELAY_MS   50
 
 #define BAUD_RATE 115200
 #define FRAME_MAX 176
@@ -291,6 +297,27 @@ static void split_two(const char* text, char* top, char* bottom) {
 
 static void wake_worker(LinkApp* app) {
     if(app->worker) furi_thread_flags_set(furi_thread_get_id(app->worker), EvUi);
+}
+
+static bool gpio_5v_present(void) {
+    return furi_hal_power_is_otg_enabled() ||
+           furi_hal_power_get_usb_voltage() >= USB_VBUS_5V_THRESHOLD;
+}
+
+// Ask the power service for GPIO 5V. On USB the boost is postponed, but pin 1
+// is already live from VBUS. Leave the request set so 5V stays on after exit.
+static bool ensure_gpio_5v(Power* power) {
+    if(gpio_5v_present()) {
+        if(!power_is_otg_enabled(power)) power_enable_otg(power, true);
+        return true;
+    }
+
+    power_enable_otg(power, true);
+    for(uint8_t i = 0; i < OTG_ENABLE_ATTEMPTS; i++) {
+        if(gpio_5v_present()) return true;
+        furi_delay_ms(OTG_ENABLE_DELAY_MS);
+    }
+    return gpio_5v_present();
 }
 
 static bool key_is_blank(const uint8_t key[SECRET_LEN]) {
@@ -1421,25 +1448,28 @@ int32_t meshcore_zero_app(void* p) {
     view_dispatcher_add_view(app->view_dispatcher, ViewType, submenu_get_view(app->submenu));
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
 
-    // The Nibble's UART twitches as 5V comes up. Expansion detection treats
-    // that edge as a module, takes USART, and the acquire below would fail
-    // the furi_check. Disable detection before enabling 5V.
+    // Cold-powering the Nibble makes its UART twitch. Expansion detection can
+    // treat that as a module, grab USART, and furi_check when the acquire
+    // fails. Disable detection, claim USART first, then enable GPIO 5V.
     Expansion* expansion = furi_record_open(RECORD_EXPANSION);
+    Power* power = furi_record_open(RECORD_POWER);
     expansion_disable(expansion);
 
-    app->otg_was_on = furi_hal_power_is_otg_enabled();
-    if(!app->otg_was_on) furi_hal_power_enable_otg();
-
+    app->otg_was_on = gpio_5v_present();
     app->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
-    if(app->serial) {
+    if(!app->serial) {
+        set_lines(app, "Meshcore Zero", "Serial is busy", "Back to exit", "");
+    } else if(!ensure_gpio_5v(power)) {
+        furi_hal_serial_control_release(app->serial);
+        app->serial = NULL;
+        set_lines(app, "Meshcore Zero", "No GPIO 5V power", "Enable 5V or USB", "");
+    } else {
         furi_hal_serial_init(app->serial, BAUD_RATE);
         furi_hal_serial_async_rx_start(app->serial, on_serial_rx, app, false);
 
         app->worker = furi_thread_alloc_ex("MeshcoreZero", 3072, link_worker, app);
         furi_thread_start(app->worker);
         paint(app);
-    } else {
-        set_lines(app, "Meshcore Zero", "Serial is busy", "Back to exit", "");
     }
     view_dispatcher_run(app->view_dispatcher);
 
@@ -1456,7 +1486,9 @@ int32_t meshcore_zero_app(void* p) {
         furi_hal_serial_control_release(app->serial);
         app->serial = NULL;
     }
+    // Leave OTG requested so the radio stays powered for the phone.
     expansion_enable(expansion);
+    furi_record_close(RECORD_POWER);
     furi_record_close(RECORD_EXPANSION);
 
     view_dispatcher_remove_view(app->view_dispatcher, ViewType);
