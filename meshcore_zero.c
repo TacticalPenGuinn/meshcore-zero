@@ -67,7 +67,9 @@
 #define LINK_TIMEOUT_MS   4000
 // Keep host battery fresh on the radio (window is 90s).
 #define HOST_BATT_INTERVAL_MS 20000
-// Short haptic on new traffic; cooldown avoids peek/burst spam.
+// Incoming-message haptic length (stock single_vibro is only 100ms).
+#define BUZZ_MS               250
+// Cooldown avoids peek/burst spam.
 #define BUZZ_COOLDOWN_MS      1000
 
 #define PKT_OK             0x00
@@ -237,6 +239,19 @@ typedef struct {
 static const uint8_t PUBLIC_CHANNEL_KEY[SECRET_LEN] = {
     0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a,
     0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
+};
+
+// Vibro only — longer than stock sequence_single_vibro (100ms), no sound/LED.
+static const NotificationMessage message_delay_buzz = {
+    .type = NotificationMessageTypeDelay,
+    .data.delay.length = BUZZ_MS,
+};
+
+static const NotificationSequence sequence_msg_buzz = {
+    &message_vibro_on,
+    &message_delay_buzz,
+    &message_vibro_off,
+    NULL,
 };
 
 static void set_screen(LinkApp* app, const LinkModel* src) {
@@ -1039,13 +1054,13 @@ static bool log_add(ChannelLog* log, uint32_t ts, const char* text) {
     return true;
 }
 
-// One short vibro per arrival burst. Skips until the first history peek finishes.
+// One vibro per arrival burst. Skips until the first history peek finishes.
 static void buzz_incoming(LinkApp* app) {
     if(!app->notifications || !app->buzz_armed) return;
     uint32_t now = furi_get_tick();
     if(app->buzz_at && (now - app->buzz_at) < BUZZ_COOLDOWN_MS) return;
     app->buzz_at = now;
-    notification_message(app->notifications, &sequence_single_vibro);
+    notification_message(app->notifications, &sequence_msg_buzz);
 }
 
 static void arm_buzz(LinkApp* app) {
