@@ -14,6 +14,7 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 - Reads the last 12 messages on the open channel. Up and Down scroll that list. The read does not remove the messages from the radio, so the phone can still sync them. The Nibble image has to understand that peek command.
 - Left opens the eight channel slots already on the radio. OK opens a named channel and shows only that channel's messages. Up and Down scroll them. The next message goes to the open channel. OK on an empty slot asks whether the new channel is Public, a hashtag, or private, then writes it into that slot.
 - Right opens contacts already stored on the radio (from the phone app). OK opens a direct-message thread with that contact. OK again opens the keyboard; Save sends a DM. Reading still leaves the radio's queue for the phone.
+- Buzzes once (short haptic) when a new channel or DM arrives. History load and rapid bursts are throttled so it does not spam.
 - While connected, sends the Flipper battery percent (and millivolts) to the radio over UART every ~20s so the Nibble UI can show host charge instead of empty. Needs the Nibble companion build that understands `CMD_SET_HOST_BATTERY` (68).
 - Leaves 5V on when you exit, so the radio stays up for the phone.
 
