@@ -16,7 +16,9 @@ The app shows up as **Meshcore Zero** in the Flipper's GPIO apps. It is built fo
 - Right opens contacts already stored on the radio (from the phone app). OK opens a direct-message thread with that contact. OK again opens the keyboard; Save sends a DM. Reading still leaves the radio's queue for the phone.
 - Buzzes once (~175ms haptic, no sound) when a new channel or DM arrives. History load and rapid bursts are throttled so it does not spam.
 
-![GPIO menu launches Meshcore Zero, radio boots, then PenGuinn Hello world arrives with a Flipper buzz](photos/incoming-buzz.gif)
+![GPIO menu launches Meshcore Zero, Meshcore Zero splash, Connecting, then PenGuinn Hello World](photos/demo-splash-boot.gif)
+
+HQ demos (1080p MP4 + GIF): [splash boot MP4](photos/demo-splash-boot.mp4) · [splash boot GIF](photos/demo-splash-boot.gif) · [DM flow MP4](photos/demo-dm-flow.mp4) · [DM flow GIF](photos/demo-dm-flow.gif)
 
 - While connected, sends the Flipper battery percent (and millivolts) to the radio over UART every ~20s so the Nibble UI can show host charge instead of empty. Needs the Nibble companion build that understands `CMD_SET_HOST_BATTERY` (68).
 - Leaves 5V on when you exit, so the radio stays up for the phone.
