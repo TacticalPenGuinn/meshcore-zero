@@ -5,6 +5,7 @@
 // History comes from a peek, which copies messages and leaves the phone's queue.
 
 #include "sha256.h"
+#include "meshcore_zero_icons.h"
 
 #include <furi.h>
 #include <furi_hal.h>
@@ -14,6 +15,7 @@
 #include <power/power_service/power.h>
 #include <storage/storage.h>
 #include <gui/gui.h>
+#include <gui/icon.h>
 #include <gui/elements.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/text_input.h>
@@ -284,7 +286,6 @@ static void show_splash(LinkApp* app) {
     LinkModel screen;
     memset(&screen, 0, sizeof(screen));
     screen.splash = true;
-    snprintf(screen.title, sizeof(screen.title), "Meshcore zero");
     set_screen(app, &screen);
 }
 
@@ -728,10 +729,11 @@ static void link_draw(Canvas* canvas, void* ctx) {
     canvas_clear(canvas);
 
     if(model->splash) {
-        // Centered brand only — FontKeyboard (profont11) is the tallest stock
-        // letter font; FontBigNumbers is digits-only. No title rule / subtitle.
-        canvas_set_font(canvas, FontKeyboard);
-        canvas_draw_str_aligned(canvas, 64, 32, AlignCenter, AlignCenter, model->title);
+        // Large two-line bitmap (images/splash.png → I_splash), not tiny stock text.
+        const Icon* splash = &I_splash;
+        int32_t x = (128 - icon_get_width(splash)) / 2;
+        int32_t y = (64 - icon_get_height(splash)) / 2;
+        canvas_draw_icon(canvas, x, y, splash);
         return;
     }
 
