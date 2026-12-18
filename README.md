@@ -76,7 +76,7 @@ Workflow artifacts still appear on each run (they expire). Prefer **Releases** f
 
 ## Usage
 
-1. Start **Meshcore Zero** from the GPIO category of the apps menu. The app turns on 5V and connects to the radio.
+1. Start **Meshcore Zero** from the GPIO category of the apps menu. A short splash shows the app name while 5V and the UART come up, then the connecting screen. The app turns on 5V and connects to the radio.
 2. Once connected, the screen title is the open channel, starting with Public. Direct messages use an `@name` title. Up and Down move through that channel's messages. Channel chat labels are Left **Ch**, OK **Write**, Right **DM**. A small `3/12` above the buttons is the message place when there is history.
 3. Press Left for the channel list. Up and Down move through slots 0 to 7. A star marks the channel you are reading. OK (**Open**) opens a named slot and shows its messages, newest first. Right **Back** (or the physical Back key) returns to the channel chat without changing the open channel.
 4. OK on an empty slot (**Add**) asks which type to add. Public writes the shared Public channel into that slot. Hashtag asks for a name, puts a # in front of it, and uses the key anyone can work out from that name. Private asks for a name and writes a random key that stays on the radio. A short Back on the name screen returns to the type list. A filled slot is left as it is.

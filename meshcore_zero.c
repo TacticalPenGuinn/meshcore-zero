@@ -169,6 +169,8 @@ typedef struct {
     uint8_t hl_mask;
     uint8_t scroll_pos;
     uint8_t scroll_total;
+    // Startup brand screen (no chrome) until the connect UI is ready.
+    bool splash;
 } LinkModel;
 
 typedef struct {
@@ -270,6 +272,15 @@ static void set_lines(LinkApp* app, const char* a, const char* b, const char* c,
     snprintf(screen.body2, sizeof(screen.body2), "%s", c);
     // Legacy path: one status line, no button chrome (Back is the physical key).
     if(d && d[0]) snprintf(screen.status, sizeof(screen.status), "%s", d);
+    set_screen(app, &screen);
+}
+
+// Cover the blank title-rule flash while 5V settles and UART is claimed.
+static void show_splash(LinkApp* app) {
+    LinkModel screen;
+    memset(&screen, 0, sizeof(screen));
+    screen.splash = true;
+    snprintf(screen.title, sizeof(screen.title), "Meshcore Zero");
     set_screen(app, &screen);
 }
 
@@ -683,6 +694,15 @@ static void draw_body_row(Canvas* canvas, int32_t y, const char* text, bool sele
 static void link_draw(Canvas* canvas, void* ctx) {
     LinkModel* model = ctx;
     canvas_clear(canvas);
+
+    if(model->splash) {
+        // Centered brand only — no title rule (that lone line was the flash).
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 28, AlignCenter, AlignCenter, model->title);
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 44, AlignCenter, AlignCenter, "Mesh messaging");
+        return;
+    }
 
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str(canvas, 2, 10, model->title);
@@ -1604,6 +1624,9 @@ int32_t meshcore_zero_app(void* p) {
     submenu_add_item(app->submenu, "Private", KindPrivate, type_chosen, app);
     view_set_previous_callback(submenu_get_view(app->submenu), type_back);
     view_dispatcher_add_view(app->view_dispatcher, ViewType, submenu_get_view(app->submenu));
+    // Paint splash before the first frame so the empty title-rule never shows
+    // during the 5V settle / UART acquire wait (about 1–2s).
+    show_splash(app);
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
 
     // Battery-only OTG inrush can remount the SD card. That reloads expansion
