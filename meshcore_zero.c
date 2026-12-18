@@ -68,7 +68,7 @@
 // Keep host battery fresh on the radio (window is 90s).
 #define HOST_BATT_INTERVAL_MS 20000
 // Incoming-message haptic length (stock single_vibro is only 100ms).
-#define BUZZ_MS               250
+#define BUZZ_MS               175
 // Cooldown avoids peek/burst spam.
 #define BUZZ_COOLDOWN_MS      1000
 
