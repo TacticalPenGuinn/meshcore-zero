@@ -11,6 +11,8 @@
 #include <furi_hal_power.h>
 #include <furi_hal_random.h>
 #include <expansion/expansion.h>
+#include <power/power_service/power.h>
+#include <storage/storage.h>
 #include <gui/gui.h>
 #include <gui/elements.h>
 #include <gui/modules/submenu.h>
@@ -18,11 +20,28 @@
 #include <gui/view_dispatcher.h>
 #include <gui/view.h>
 
+#define TAG "MeshcoreZero"
+
+// USB feeds GPIO pin 1 directly above this; OTG boost is for battery-only.
+#define USB_VBUS_5V_THRESHOLD 4.5f
+#define OTG_ENABLE_ATTEMPTS   10
+#define OTG_ENABLE_DELAY_MS   50
+// After enabling OTG, wait for Nibble boot + any SD remount before USART.
+#define OTG_SETTLE_MS         1500
+#define OTG_SETTLE_ALREADY_MS 200
+#define UART_ACQUIRE_TRIES    8
+#define UART_ACQUIRE_GAP_MS   100
+// Stop hammering APP_START and offer Retry.
+#define CONNECT_MAX_TRIES     5
+#define CONNECT_RETRY_MS      3000
+
 #define BAUD_RATE 115200
 #define FRAME_MAX 176
 #define NAME_MAX  20
 #define TEXT_MAX  40
 #define LINE_MAX  21
+
+#define BOOT_LOG_PATH APP_DATA_PATH("boot.log")
 
 #define CMD_SEND_TXT_MSG         2
 #define CMD_SEND_CHANNEL_TXT_MSG 3
@@ -157,9 +176,14 @@ typedef struct {
     FuriStreamBuffer* rx_stream;
     FuriHalSerialHandle* serial;
     FuriMutex* lock;
+    Expansion* expansion;
+    Storage* storage;
 
     bool otg_was_on;
     bool connected;
+    bool connect_paused;
+    bool connect_kick;
+    uint8_t connect_tries;
     bool send_req;
     bool send_is_dm;
     bool contacts_req;
@@ -291,6 +315,64 @@ static void split_two(const char* text, char* top, char* bottom) {
 
 static void wake_worker(LinkApp* app) {
     if(app->worker) furi_thread_flags_set(furi_thread_get_id(app->worker), EvUi);
+}
+
+static bool gpio_5v_present(void) {
+    return furi_hal_power_is_otg_enabled() ||
+           furi_hal_power_get_usb_voltage() >= USB_VBUS_5V_THRESHOLD;
+}
+
+// Breadcrumbs on SD survive a reboot. Last line = last step before a crash.
+static void boot_log(Storage* storage, const char* step) {
+    if(!storage || !step) return;
+    File* file = storage_file_alloc(storage);
+    if(storage_file_open(file, BOOT_LOG_PATH, FSAM_WRITE, FSOM_OPEN_APPEND)) {
+        char line[96];
+        snprintf(
+            line,
+            sizeof(line),
+            "%lu %s\n",
+            (unsigned long)furi_get_tick(),
+            step);
+        storage_file_write(file, line, strlen(line));
+        storage_file_sync(file);
+    }
+    storage_file_close(file);
+    storage_file_free(file);
+}
+
+static void boot_log_reset(Storage* storage) {
+    if(!storage) return;
+    File* file = storage_file_alloc(storage);
+    if(storage_file_open(file, BOOT_LOG_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
+        const char* line = "0 start\n";
+        storage_file_write(file, line, strlen(line));
+        storage_file_sync(file);
+    }
+    storage_file_close(file);
+    storage_file_free(file);
+}
+
+// Ask the power service for GPIO 5V. On USB the boost is postponed, but pin 1
+// is already live from VBUS. Leave the request set so 5V stays on after exit.
+static bool ensure_gpio_5v(Power* power) {
+    if(gpio_5v_present()) {
+        if(!power_is_otg_enabled(power)) power_enable_otg(power, true);
+        return true;
+    }
+
+    power_enable_otg(power, true);
+    for(uint8_t i = 0; i < OTG_ENABLE_ATTEMPTS; i++) {
+        if(gpio_5v_present()) return true;
+        furi_delay_ms(OTG_ENABLE_DELAY_MS);
+    }
+    return gpio_5v_present();
+}
+
+// OTG inrush on battery can remount the SD card; that reloads expansion
+// settings and re-arms USART detection even after expansion_disable().
+static void keep_expansion_off(LinkApp* app) {
+    if(app->expansion) expansion_disable(app->expansion);
 }
 
 static bool key_is_blank(const uint8_t key[SECRET_LEN]) {
@@ -494,11 +576,21 @@ static void build_chat_screen(LinkApp* app, LinkModel* out) {
     memset(out, 0, sizeof(*out));
     if(!app->connected) {
         snprintf(out->title, sizeof(out->title), "Meshcore Zero");
-        snprintf(out->body1, sizeof(out->body1), "Connecting...");
-        if(app->rx_bytes > 0) {
-            snprintf(out->body2, sizeof(out->body2), "rx %lu B", (unsigned long)app->rx_bytes);
+        if(app->connect_paused) {
+            snprintf(out->body1, sizeof(out->body1), "Radio not found");
+            snprintf(out->body2, sizeof(out->body2), "Check 5V / wiring");
+            snprintf(out->btn_center, sizeof(out->btn_center), "Retry");
         } else {
-            snprintf(out->body2, sizeof(out->body2), "Powering radio");
+            snprintf(out->body1, sizeof(out->body1), "Connecting...");
+            if(app->rx_bytes > 0) {
+                snprintf(
+                    out->body2,
+                    sizeof(out->body2),
+                    "rx %lu B",
+                    (unsigned long)app->rx_bytes);
+            } else {
+                snprintf(out->body2, sizeof(out->body2), "Powering radio");
+            }
         }
         return;
     }
@@ -727,6 +819,7 @@ static bool on_ok(LinkApp* app) {
     bool contacts;
     bool opened;
     bool compose;
+    bool retry = false;
     char header[SHOWN_NAME_LEN];
     furi_mutex_acquire(app->lock, FuriWaitForever);
     connected = app->connected;
@@ -736,6 +829,21 @@ static bool on_ok(LinkApp* app) {
     compose = false;
     header[0] = '\0';
     app->notice[0] = '\0';
+
+    if(!connected) {
+        if(app->connect_paused) {
+            app->connect_paused = false;
+            app->connect_tries = 0;
+            app->connect_kick = true;
+            retry = true;
+        }
+        furi_mutex_release(app->lock);
+        if(retry) {
+            paint(app);
+            wake_worker(app);
+        }
+        return true;
+    }
 
     if(contacts && app->contacts_ready && app->contact_count > 0 &&
        app->contact_cursor < app->contact_count &&
@@ -773,7 +881,6 @@ static bool on_ok(LinkApp* app) {
         }
     }
     furi_mutex_release(app->lock);
-    if(!connected) return true;
     if((listing || contacts) && opened) {
         paint(app);
         return true;
@@ -1021,6 +1128,8 @@ static void on_self_info(LinkApp* app, const uint8_t* frame, uint16_t len) {
     snprintf(app->node_name, sizeof(app->node_name), "%s", name);
     snprintf(app->channel_name, sizeof(app->channel_name), "Public");
     app->connected = true;
+    app->connect_paused = false;
+    app->connect_tries = 0;
     app->host_batt_now = true;
     furi_mutex_release(app->lock);
     paint(app);
@@ -1316,10 +1425,11 @@ static void send_set_channel(LinkApp* app) {
 static int32_t link_worker(void* ctx) {
     LinkApp* app = ctx;
     uint32_t next_try = furi_get_tick() + (app->otg_was_on ? 400 : 4000);
+    uint32_t next_exp_guard = furi_get_tick();
     while(true) {
         uint32_t wait = 250;
         uint32_t now = furi_get_tick();
-        if(!app->connected && now < next_try) {
+        if(!app->connected && !app->connect_paused && now < next_try) {
             uint32_t left = next_try - now;
             if(left < wait) wait = left;
         }
@@ -1333,6 +1443,13 @@ static int32_t link_worker(void* ctx) {
             else break;
         }
         if(events & EvStop) break;
+
+        // CardMount can re-arm expansion while we hold USART (firmware #4531).
+        now = furi_get_tick();
+        if((int32_t)(now - next_exp_guard) >= 0) {
+            keep_expansion_off(app);
+            next_exp_guard = now + 250;
+        }
 
         uint8_t buf[64];
         size_t got;
@@ -1351,11 +1468,23 @@ static int32_t link_worker(void* ctx) {
         bool send_pending = false;
         bool contacts_pending = false;
         bool batt_now = false;
+        bool kick = false;
+        bool paused = false;
+        bool linked = false;
+        uint8_t tries = 0;
         furi_mutex_acquire(app->lock, FuriWaitForever);
         save_pending = app->new_channel.save_pending;
         send_pending = app->send_req;
         contacts_pending = app->contacts_req;
         batt_now = app->host_batt_now;
+        kick = app->connect_kick;
+        paused = app->connect_paused;
+        linked = app->connected;
+        tries = app->connect_tries;
+        if(kick) {
+            app->connect_kick = false;
+            next_try = furi_get_tick();
+        }
         furi_mutex_release(app->lock);
         // A peek or contacts reply owns the link until it finishes. The flags stay
         // set and the next idle pass writes the channel, DM, or message.
@@ -1367,17 +1496,29 @@ static int32_t link_worker(void* ctx) {
 
         now = furi_get_tick();
         // Host battery is fire-and-forget; send after connect and every ~20s.
-        if(app->connected && app->serial &&
+        if(linked && app->serial &&
            (batt_now || (int32_t)(now - app->host_batt_next) >= 0)) {
             send_host_battery(app);
         }
 
         now = furi_get_tick();
-        if(!app->connected && (int32_t)(now - next_try) >= 0) {
-            link_set_state(app, StConnect);
-            send_app_start(app);
-            next_try = now + 3000;
-            paint(app);
+        if(!linked && !paused && app->serial && (int32_t)(now - next_try) >= 0) {
+            if(tries >= CONNECT_MAX_TRIES) {
+                furi_mutex_acquire(app->lock, FuriWaitForever);
+                app->connect_paused = true;
+                furi_mutex_release(app->lock);
+                link_set_state(app, StIdle);
+                boot_log(app->storage, "connect_give_up");
+                paint(app);
+            } else {
+                furi_mutex_acquire(app->lock, FuriWaitForever);
+                app->connect_tries++;
+                furi_mutex_release(app->lock);
+                link_set_state(app, StConnect);
+                send_app_start(app);
+                next_try = now + CONNECT_RETRY_MS;
+                paint(app);
+            }
         }
     }
     return 0;
@@ -1421,25 +1562,50 @@ int32_t meshcore_zero_app(void* p) {
     view_dispatcher_add_view(app->view_dispatcher, ViewType, submenu_get_view(app->submenu));
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
 
-    // The Nibble's UART twitches as 5V comes up. Expansion detection treats
-    // that edge as a module, takes USART, and the acquire below would fail
-    // the furi_check. Disable detection before enabling 5V.
-    Expansion* expansion = furi_record_open(RECORD_EXPANSION);
-    expansion_disable(expansion);
+    // Battery-only OTG inrush can remount the SD card. That reloads expansion
+    // settings and re-arms USART detection (flipperzero-firmware#4531). If we
+    // already hold USART, the expansion worker furi_checks on a failed acquire.
+    // Order: disable → enable 5V → settle → disable again → then claim USART.
+    // boot.log on the SD card records each step for offline crash diagnosis.
+    app->expansion = furi_record_open(RECORD_EXPANSION);
+    app->storage = furi_record_open(RECORD_STORAGE);
+    Power* power = furi_record_open(RECORD_POWER);
 
-    app->otg_was_on = furi_hal_power_is_otg_enabled();
-    if(!app->otg_was_on) furi_hal_power_enable_otg();
+    boot_log_reset(app->storage);
+    boot_log(app->storage, "expansion_disable");
+    keep_expansion_off(app);
 
-    app->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
-    if(app->serial) {
-        furi_hal_serial_init(app->serial, BAUD_RATE);
-        furi_hal_serial_async_rx_start(app->serial, on_serial_rx, app, false);
-
-        app->worker = furi_thread_alloc_ex("MeshcoreZero", 3072, link_worker, app);
-        furi_thread_start(app->worker);
-        paint(app);
+    app->otg_was_on = gpio_5v_present();
+    boot_log(app->storage, app->otg_was_on ? "5v_already_on" : "otg_enable");
+    if(!ensure_gpio_5v(power)) {
+        boot_log(app->storage, "otg_fail");
+        set_lines(app, "Meshcore Zero", "No GPIO 5V power", "Enable 5V or USB", "");
     } else {
-        set_lines(app, "Meshcore Zero", "Serial is busy", "Back to exit", "");
+        boot_log(app->storage, "otg_ok_settle");
+        furi_delay_ms(app->otg_was_on ? OTG_SETTLE_ALREADY_MS : OTG_SETTLE_MS);
+
+        for(uint8_t i = 0; i < UART_ACQUIRE_TRIES; i++) {
+            boot_log(app->storage, "expansion_disable_again");
+            keep_expansion_off(app);
+            boot_log(app->storage, "uart_acquire");
+            app->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
+            if(app->serial) break;
+            furi_delay_ms(UART_ACQUIRE_GAP_MS);
+        }
+
+        if(!app->serial) {
+            boot_log(app->storage, "uart_busy");
+            set_lines(app, "Meshcore Zero", "Serial is busy", "Back to exit", "");
+        } else {
+            boot_log(app->storage, "uart_init");
+            furi_hal_serial_init(app->serial, BAUD_RATE);
+            furi_hal_serial_async_rx_start(app->serial, on_serial_rx, app, false);
+            boot_log(app->storage, "uart_ready");
+
+            app->worker = furi_thread_alloc_ex("MeshcoreZero", 3072, link_worker, app);
+            furi_thread_start(app->worker);
+            paint(app);
+        }
     }
     view_dispatcher_run(app->view_dispatcher);
 
@@ -1456,8 +1622,14 @@ int32_t meshcore_zero_app(void* p) {
         furi_hal_serial_control_release(app->serial);
         app->serial = NULL;
     }
-    expansion_enable(expansion);
+    // Leave OTG requested so the radio stays powered for the phone.
+    boot_log(app->storage, "exit");
+    expansion_enable(app->expansion);
+    furi_record_close(RECORD_POWER);
+    furi_record_close(RECORD_STORAGE);
     furi_record_close(RECORD_EXPANSION);
+    app->storage = NULL;
+    app->expansion = NULL;
 
     view_dispatcher_remove_view(app->view_dispatcher, ViewType);
     view_dispatcher_remove_view(app->view_dispatcher, ViewKeyboard);
