@@ -19,6 +19,7 @@
 #include <gui/modules/text_input.h>
 #include <gui/view_dispatcher.h>
 #include <gui/view.h>
+#include <notification/notification_messages.h>
 
 #define TAG "MeshcoreZero"
 
@@ -66,6 +67,10 @@
 #define LINK_TIMEOUT_MS   4000
 // Keep host battery fresh on the radio (window is 90s).
 #define HOST_BATT_INTERVAL_MS 20000
+// Incoming-message haptic length (stock single_vibro is only 100ms).
+#define BUZZ_MS               175
+// Cooldown avoids peek/burst spam.
+#define BUZZ_COOLDOWN_MS      1000
 
 #define PKT_OK             0x00
 #define PKT_ERR            0x01
@@ -178,6 +183,7 @@ typedef struct {
     FuriMutex* lock;
     Expansion* expansion;
     Storage* storage;
+    NotificationApp* notifications;
 
     bool otg_was_on;
     bool connected;
@@ -190,9 +196,12 @@ typedef struct {
     bool peek_again;
     bool needs_radio;
     bool host_batt_now;
+    // After the first history peek, buzz once per new channel/DM arrival.
+    bool buzz_armed;
     LinkState state;
     uint32_t wait_deadline;
     uint32_t host_batt_next;
+    uint32_t buzz_at;
     uint32_t rx_bytes;
     FrameParse parse;
     uint16_t frame_len;
@@ -230,6 +239,19 @@ typedef struct {
 static const uint8_t PUBLIC_CHANNEL_KEY[SECRET_LEN] = {
     0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a,
     0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
+};
+
+// Vibro only — longer than stock sequence_single_vibro (100ms), no sound/LED.
+static const NotificationMessage message_delay_buzz = {
+    .type = NotificationMessageTypeDelay,
+    .data.delay.length = BUZZ_MS,
+};
+
+static const NotificationSequence sequence_msg_buzz = {
+    &message_vibro_on,
+    &message_delay_buzz,
+    &message_vibro_off,
+    NULL,
 };
 
 static void set_screen(LinkApp* app, const LinkModel* src) {
@@ -1014,10 +1036,10 @@ static void scan_next_channel(LinkApp* app) {
     }
 }
 
-static void log_add(ChannelLog* log, uint32_t ts, const char* text) {
-    if(!text || !text[0]) return;
+static bool log_add(ChannelLog* log, uint32_t ts, const char* text) {
+    if(!text || !text[0]) return false;
     for(uint8_t i = 0; i < log->count; i++) {
-        if(log->items[i].ts == ts && strcmp(log->items[i].text, text) == 0) return;
+        if(log->items[i].ts == ts && strcmp(log->items[i].text, text) == 0) return false;
     }
     bool follow_tail = (log->count == 0) || (log->cursor + 1 >= log->count);
     if(log->count == HIST_MAX) {
@@ -1029,24 +1051,41 @@ static void log_add(ChannelLog* log, uint32_t ts, const char* text) {
     item->ts = ts;
     snprintf(item->text, sizeof(item->text), "%s", text);
     if(follow_tail) log->cursor = (uint8_t)(log->count - 1);
+    return true;
 }
 
-static void hist_add(LinkApp* app, uint8_t channel, uint32_t ts, const char* text) {
-    if(channel >= CHAN_MAX || !text || !text[0]) return;
+// One vibro per arrival burst. Skips until the first history peek finishes.
+static void buzz_incoming(LinkApp* app) {
+    if(!app->notifications || !app->buzz_armed) return;
+    uint32_t now = furi_get_tick();
+    if(app->buzz_at && (now - app->buzz_at) < BUZZ_COOLDOWN_MS) return;
+    app->buzz_at = now;
+    notification_message(app->notifications, &sequence_msg_buzz);
+}
+
+static void arm_buzz(LinkApp* app) {
+    app->buzz_armed = true;
+}
+
+static bool hist_add(LinkApp* app, uint8_t channel, uint32_t ts, const char* text) {
+    if(channel >= CHAN_MAX || !text || !text[0]) return false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    log_add(&app->log[channel], ts, text);
+    bool added = log_add(&app->log[channel], ts, text);
     furi_mutex_release(app->lock);
     paint(app);
+    return added;
 }
 
-static void dm_hist_add(LinkApp* app, const uint8_t pub[PUB_PREFIX_LEN], uint32_t ts, const char* text) {
-    if(!text || !text[0]) return;
+static bool dm_hist_add(LinkApp* app, const uint8_t pub[PUB_PREFIX_LEN], uint32_t ts, const char* text) {
+    if(!text || !text[0]) return false;
+    bool added = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     if(app->dm_mode && memcmp(app->dm_pub, pub, PUB_PREFIX_LEN) == 0) {
-        log_add(&app->dm_log, ts, text);
+        added = log_add(&app->dm_log, ts, text);
     }
     furi_mutex_release(app->lock);
     paint(app);
+    return added;
 }
 
 static void send_draft(LinkApp* app) {
@@ -1106,7 +1145,7 @@ static void send_draft(LinkApp* app) {
 static void show_channel_message(LinkApp* app, uint8_t channel, uint32_t ts, const uint8_t* text, uint16_t len) {
     char body[TEXT_MAX + 1];
     copy_printable(body, sizeof(body), text, len);
-    hist_add(app, channel, ts, body);
+    if(hist_add(app, channel, ts, body)) buzz_incoming(app);
 }
 
 static uint16_t channel_text_offset(const uint8_t* frame, uint16_t len) {
@@ -1198,7 +1237,7 @@ static void on_contact_text(LinkApp* app, const uint8_t* frame, uint16_t len) {
     memcpy(&ts, frame + ts_at, 4);
     char body[TEXT_MAX + 1];
     copy_printable(body, sizeof(body), frame + text_at, (uint16_t)(len - text_at));
-    dm_hist_add(app, pub, ts, body);
+    if(dm_hist_add(app, pub, ts, body)) buzz_incoming(app);
 }
 
 static void on_no_more(LinkApp* app) {
@@ -1206,6 +1245,7 @@ static void on_no_more(LinkApp* app) {
         furi_mutex_acquire(app->lock, FuriWaitForever);
         app->needs_radio = false;
         furi_mutex_release(app->lock);
+        arm_buzz(app);
     }
     link_set_state(app, StIdle);
     paint(app);
@@ -1282,6 +1322,7 @@ static void on_link_timeout(LinkApp* app) {
     if(app->state == StIdle) return;
 
     if(app->state == StPeek) {
+        arm_buzz(app);
         link_set_state(app, StIdle);
         paint(app);
         if(app->peek_again) send_peek(app);
@@ -1325,6 +1366,8 @@ static void on_frame(LinkApp* app, const uint8_t* frame, uint16_t len) {
         return;
     }
     if(kind == PKT_MSG_WAITING) {
+        // Radio push for any new queue traffic (channel or DM).
+        buzz_incoming(app);
         app->peek_again = true;
         if(app->state == StIdle) send_peek(app);
         return;
@@ -1533,6 +1576,7 @@ int32_t meshcore_zero_app(void* p) {
 
     app->rx_stream = furi_stream_buffer_alloc(2048, 1);
     app->gui = furi_record_open(RECORD_GUI);
+    app->notifications = furi_record_open(RECORD_NOTIFICATION);
     app->view_dispatcher = view_dispatcher_alloc();
     view_dispatcher_attach_to_gui(app->view_dispatcher, app->gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_set_event_callback_context(app->view_dispatcher, app);
@@ -1639,6 +1683,8 @@ int32_t meshcore_zero_app(void* p) {
     view_free(app->view);
     view_dispatcher_free(app->view_dispatcher);
     furi_record_close(RECORD_GUI);
+    furi_record_close(RECORD_NOTIFICATION);
+    app->notifications = NULL;
     furi_stream_buffer_free(app->rx_stream);
     furi_mutex_free(app->lock);
     free(app);
