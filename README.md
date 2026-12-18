@@ -113,6 +113,10 @@ Connecting while the Flipper powers the radio and waits for self-info.
 
 ![Meshcore Zero connecting screen with Powering radio](photos/connecting.png)
 
+If the radio never answers, the app stops retrying and shows **Retry** (OK) instead of looping forever.
+
+![Meshcore Zero Radio not found Check 5V / wiring with Retry](photos/radio-not-found-retry.png)
+
 Public channel chat. Left **Ch**, OK **Write**, Right **DM**, with `9/9` above the buttons.
 
 ![Public channel showing PenGuinn: Hello! with Ch Write DM buttons](photos/channel-chat.png)
