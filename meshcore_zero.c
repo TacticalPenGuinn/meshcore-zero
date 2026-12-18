@@ -5,6 +5,7 @@
 // History comes from a peek, which copies messages and leaves the phone's queue.
 
 #include "sha256.h"
+#include "meshcore_zero_icons.h"
 
 #include <furi.h>
 #include <furi_hal.h>
@@ -14,6 +15,7 @@
 #include <power/power_service/power.h>
 #include <storage/storage.h>
 #include <gui/gui.h>
+#include <gui/icon.h>
 #include <gui/elements.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/text_input.h>
@@ -35,6 +37,8 @@
 // Stop hammering APP_START and offer Retry.
 #define CONNECT_MAX_TRIES     5
 #define CONNECT_RETRY_MS      3000
+// Keep the brand splash readable even when 5V/UART are already up.
+#define SPLASH_MIN_MS         2000
 
 #define BAUD_RATE 115200
 #define FRAME_MAX 176
@@ -169,6 +173,8 @@ typedef struct {
     uint8_t hl_mask;
     uint8_t scroll_pos;
     uint8_t scroll_total;
+    // Startup brand screen (no chrome) until the connect UI is ready.
+    bool splash;
 } LinkModel;
 
 typedef struct {
@@ -189,6 +195,8 @@ typedef struct {
     bool connected;
     bool connect_paused;
     bool connect_kick;
+    // Non-zero while the startup splash must stay exclusive on screen.
+    uint32_t splash_until;
     uint8_t connect_tries;
     bool send_req;
     bool send_is_dm;
@@ -271,6 +279,35 @@ static void set_lines(LinkApp* app, const char* a, const char* b, const char* c,
     // Legacy path: one status line, no button chrome (Back is the physical key).
     if(d && d[0]) snprintf(screen.status, sizeof(screen.status), "%s", d);
     set_screen(app, &screen);
+}
+
+// Cover the blank title-rule flash while 5V settles and UART is claimed.
+static void show_splash(LinkApp* app) {
+    LinkModel screen;
+    memset(&screen, 0, sizeof(screen));
+    screen.splash = true;
+    set_screen(app, &screen);
+}
+
+static void splash_begin(LinkApp* app) {
+    app->splash_until = furi_get_tick() + SPLASH_MIN_MS;
+    show_splash(app);
+}
+
+// Block until the minimum splash time has elapsed, then allow paint/set_lines.
+static void splash_hold_remaining(LinkApp* app) {
+    if(!app->splash_until) return;
+    uint32_t now = furi_get_tick();
+    if((int32_t)(app->splash_until - now) > 0) {
+        furi_delay_ms(app->splash_until - now);
+    }
+    app->splash_until = 0;
+}
+
+// True while splash must own the canvas (worker paint must not show Connecting).
+static bool splash_holding(LinkApp* app) {
+    if(!app->splash_until) return false;
+    return (int32_t)(app->splash_until - furi_get_tick()) > 0;
 }
 
 static void format_chat_title(char* dest, size_t size, bool dm, const char* name) {
@@ -659,6 +696,13 @@ static void build_chat_screen(LinkApp* app, LinkModel* out) {
 }
 
 static void paint(LinkApp* app) {
+    // Keep splash exclusive until the hold ends so Connecting never draws over it.
+    if(splash_holding(app)) {
+        show_splash(app);
+        return;
+    }
+    app->splash_until = 0;
+
     LinkModel screen;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     if(app->contacts_open) build_contacts_screen(app, &screen);
@@ -683,6 +727,15 @@ static void draw_body_row(Canvas* canvas, int32_t y, const char* text, bool sele
 static void link_draw(Canvas* canvas, void* ctx) {
     LinkModel* model = ctx;
     canvas_clear(canvas);
+
+    if(model->splash) {
+        // Large two-line bitmap (images/splash.png → I_splash), not tiny stock text.
+        const Icon* splash = &I_splash;
+        int32_t x = (128 - icon_get_width(splash)) / 2;
+        int32_t y = (64 - icon_get_height(splash)) / 2;
+        canvas_draw_icon(canvas, x, y, splash);
+        return;
+    }
 
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str(canvas, 2, 10, model->title);
@@ -1604,6 +1657,9 @@ int32_t meshcore_zero_app(void* p) {
     submenu_add_item(app->submenu, "Private", KindPrivate, type_chosen, app);
     view_set_previous_callback(submenu_get_view(app->submenu), type_back);
     view_dispatcher_add_view(app->view_dispatcher, ViewType, submenu_get_view(app->submenu));
+    // Paint splash before the first frame so the empty title-rule never shows
+    // during the 5V settle / UART acquire wait. Hold at least SPLASH_MIN_MS.
+    splash_begin(app);
     view_dispatcher_switch_to_view(app->view_dispatcher, ViewChat);
 
     // Battery-only OTG inrush can remount the SD card. That reloads expansion
@@ -1623,6 +1679,7 @@ int32_t meshcore_zero_app(void* p) {
     boot_log(app->storage, app->otg_was_on ? "5v_already_on" : "otg_enable");
     if(!ensure_gpio_5v(power)) {
         boot_log(app->storage, "otg_fail");
+        splash_hold_remaining(app);
         set_lines(app, "Meshcore Zero", "No GPIO 5V power", "Enable 5V or USB", "");
     } else {
         boot_log(app->storage, "otg_ok_settle");
@@ -1639,6 +1696,7 @@ int32_t meshcore_zero_app(void* p) {
 
         if(!app->serial) {
             boot_log(app->storage, "uart_busy");
+            splash_hold_remaining(app);
             set_lines(app, "Meshcore Zero", "Serial is busy", "Back to exit", "");
         } else {
             boot_log(app->storage, "uart_init");
@@ -1648,6 +1706,8 @@ int32_t meshcore_zero_app(void* p) {
 
             app->worker = furi_thread_alloc_ex("MeshcoreZero", 3072, link_worker, app);
             furi_thread_start(app->worker);
+            // Finish the splash hold on the main thread, then one clean connect frame.
+            splash_hold_remaining(app);
             paint(app);
         }
     }
